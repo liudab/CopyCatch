@@ -37,6 +37,9 @@ sys.stdout.reconfigure(encoding="utf-8")
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 import selfdup_detect as sd  # noqa: E402  算法主库（复用全部验证管线）
+import cc_model as ccm       # noqa: E402  统一数据模型（results schema v2）
+import cc_config as ccc      # noqa: E402  配置外置（阈值全部离开代码）
+import cc_features as ccf    # noqa: E402  分层特征（两模式共享实现）
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif",
             ".tiff", ".jfif"}
@@ -64,10 +67,11 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
 
     def add_record(img: np.ndarray, name: str, kind: str, idx: int,
                    origin: str | None = None,
-                   alpha: np.ndarray | None = None) -> dict | None:
+                   alpha: np.ndarray | None = None,
+                   locator: dict | None = None) -> dict | None:
         h, w = img.shape[:2]
         stem = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", src.stem)[:40]
-        png_name = f"{stem}__{idx:03d}_{re.sub(r'[^\\w\\u4e00-\\u9fff.-]+', '_', name)[:40]}.png"
+        png_name = f"{stem}__{idx:03d}_{re.sub(r'[^\\w\u4e00-\u9fff.-]+', '_', name)[:40]}.png"
         png_path = media_dir / png_name
         # 保留 alpha 写 PNG：RGBA 原图的排除掩码依赖 alpha（丢掉会使掩码漂移、
         # 特征集改变，曾致 DAPI 真簇被巨簇吸收）
@@ -83,6 +87,7 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
         md5 = hashlib.sha256(img.tobytes()).hexdigest()
         return dict(id=len(records), name=name, src_file=str(src),
                     src_kind=kind, origin=origin, path=str(png_path),
+                    locator=locator or ccm.make_locator(str(src), kind),
                     width=int(w), height=int(h), md5=md5, size=len(img.tobytes()))
 
     def decode(data: bytes):
@@ -95,7 +100,8 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
         if img is None or min(img.shape[:2]) < 24:
             emit("warn", 0, f"跳过无法解码/过小的图片: {src.name}")
             return []
-        rec = add_record(img, src.name, "image", 0, alpha=alpha)
+        rec = add_record(img, src.name, "image", 0, alpha=alpha,
+                         locator=ccm.make_locator(str(src), "image"))
         if rec:
             rec["path_display_original"] = str(src)
             records.append(rec)
@@ -116,7 +122,9 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
                     if img is None or min(img.shape[:2]) < 24:
                         continue
                     rec = add_record(img, Path(n).name, kind, i,
-                                     origin=f"{src.name}::{n}")
+                                     origin=f"{src.name}::{n}",
+                                     locator=ccm.make_locator(str(src), kind,
+                                                              media_name=n))
                     if rec:
                         records.append(rec)
         except (zipfile.BadZipFile, OSError) as e:
@@ -142,7 +150,9 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
                         if min(img.shape[:2]) < 24:
                             continue
                         rec = add_record(img, f"p{pno + 1}_img{i}", "PDF", i,
-                                         origin=f"{src.name}::page{pno + 1}")
+                                         origin=f"{src.name}::page{pno + 1}",
+                                         locator=ccm.make_locator(str(src), "PDF",
+                                                                  page=pno + 1))
                         if rec:
                             records.append(rec)
                         i += 1
@@ -179,7 +189,9 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
                 if img is None or min(img.shape[:2]) < 24:
                     continue
                 rec = add_record(img, f"stream{i}.{kind}", "旧版Office", i,
-                                 origin=f"{src.name}::offset{s}", alpha=alpha)
+                                 origin=f"{src.name}::offset{s}", alpha=alpha,
+                                 locator=ccm.make_locator(str(src), "旧版Office",
+                                                          byte_span=[s, e]))
                 if rec:
                     records.append(rec)
         except OSError as e:
@@ -381,42 +393,74 @@ def forensic_analyze(rec: dict, outdir: Path, model_dir: Path) -> dict:
 
 # ---------------------------------------------------------------- 相似比对（文件内 + 跨文件）
 
-def _dhash(img: np.ndarray) -> int:
-    g = cv2.cvtColor(cv2.resize(img, (9, 8)), cv2.COLOR_BGR2GRAY) > 128
-    bits = g[:, 1:] ^ g[:, :-1]
-    v = 0
-    for row in bits.ravel():
-        v = ((v << 1) | int(row)) & 0x7FFFFFFFFFFFFFFF  # 63 位防 SQLite 溢出
-    return v
-
-
 def _hamming(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
 
 
-def _feature_cache(records: list[dict]) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """每图一次 SIFT（best_channel），供相似比对复用。"""
-    sift = cv2.SIFT_create(nfeatures=20000, contrastThreshold=0.012,
-                           edgeThreshold=12)
-    cache = {}
-    for r in records:
-        img = _imread_any(Path(r["path"]))
+def _mask_pass(records: list[dict], cfg: dict) -> dict[int, dict]:
+    """掩膜预处理趟（阶段 3）：逐图扩展自然掩膜，比率与 low_info 写回
+    记录（→资产报告/统计），keep 掩膜打包缓存（packbits，30MP≈4MB）
+    供 intra（detect_whole 注入）与 simil（关键点过滤+NCC exclude）复用。"""
+    store: dict[int, dict] = {}
+    for i, r in enumerate(records):
+        img, alpha = sd._imread_with_alpha(Path(r["path"]))
         if img is None:
             continue
-        ch = sd.best_channel(img)
-        kp, de = sift.detectAndCompute(ch, None)
-        if de is None or len(kp) < 16:
+        mi = ccf.natural_mask(img, alpha, cfg)
+        r["natural_ratio"] = mi["ratios"]["natural_ratio"]
+        r["content_ratio"] = mi["ratios"]["content_ratio"]
+        r["overlay_ratio"] = mi["ratios"]["overlay_ratio"]
+        r["low_info"] = mi["low_info"]
+        store[r["id"]] = dict(
+            low_info=mi["low_info"],
+            packed=np.packbits(mi["keep"], axis=None),
+            shape=mi["keep"].shape)
+        if mi["low_info"]:
+            emit("info", 0, f"低信息图（图表/文本类为主，仅哈希/全局层）: {r['name']}")
+    return store
+
+
+def _unpack_mask(entry: dict) -> np.ndarray:
+    return np.unpackbits(entry["packed"]).astype(bool)[:entry["shape"][0]
+                                                          * entry["shape"][1]
+                                                          ].reshape(entry["shape"])
+
+
+def _feature_cache(records: list[dict], cfg: dict,
+                   mask_store: dict[int, dict] | None = None) -> dict[int, tuple]:
+    """每图一次：best_channel + 扩展掩膜前置门（cc_features 统一实现），
+    供相似比对复用。feats[id] = (ch, mask_u8)——mask_u8 同时用于
+    sd.sift_match 关键点过滤与 NCC exclude。"""
+    cache = {}
+    for r in records:
+        mi = None
+        if mask_store and r["id"] in mask_store:
+            e = mask_store[r["id"]]
+            mi = dict(low_info=e["low_info"], keep=_unpack_mask(e))
+        img, alpha = sd._imread_with_alpha(Path(r["path"]))
+        if img is None:
             continue
-        cache[r["id"]] = (ch, np.float32([k.pt for k in kp]), de)
+        feat = ccf.local_for_pair(img, cfg, mi)
+        if feat is None:
+            continue
+        cache[r["id"]] = feat
     return cache
 
 
-def similar_pair(fa: tuple, fb: tuple, min_inliers: int = 16) -> dict | None:
-    """两图相似验证：SIFT + 双模型 RANSAC + Pearson/Spearman 双闸 + 区域增长，
-    与 intra 模式同一套验证闸（可信度一致）。"""
-    chA, ptsA, deA = fa
-    chB, ptsB, deB = fb
-    m = sd.sift_match(chA, chB, min_inliers)
+def similar_pair(fa: tuple, fb: tuple, min_inliers: int = 16,
+                 ncc_thr: float = 0.8, rank_offset: float = 0.05) -> dict | None:
+    """两图相似终验：SIFT + 双模型 RANSAC + Pearson/Spearman 双闸 + 区域增长，
+    与 intra 模式同一套验证闸（可信度一致）。阈值（min_inliers/ncc_thr）与
+    图内模式同源、外置可调——GUI 灵敏度控件对两条路径同等生效。
+    feats 元组 = (ch, mask_u8)：关键点级掩膜过滤（sd.sift_match）+ NCC
+    exclude（B 帧，与图内一致）——图间路径与图内同吃掩膜（阶段 3）。
+    返回核载荷（几何/相似度/区域/连线抽样），verdict 由调用方经
+    cc_model.make_match 统一给出；几何上无法成簇（含内点不足）返回 None。
+    双闸未过的"几何近失对"同样返回载荷（level=rejected），供灵敏度调参
+    时排查距离阈值多远的候选被拦。"""
+    chA, maskA = fa
+    chB, maskB = fb
+    m = sd.sift_match(chA, chB, min_inliers, maskA=maskA, maskB=maskB)
     if m is None:
         return None
     hA, wA = chA.shape[:2]
@@ -430,17 +474,19 @@ def similar_pair(fa: tuple, fb: tuple, min_inliers: int = 16) -> dict | None:
     polyA = sd.clip_poly_rect(sd.transform_points(Minv, cornersB), wA, hA)
     if polyA is None or polyB is None:
         return None
-    ncc, rank = sd.structure_correlations(chA, chB, m["M"], polyB)
-    verified = ((ncc is not None and ncc >= 0.8)
-                or (rank is not None and rank >= 0.85 and ncc is not None and ncc >= 0.5))
-    if not verified:
-        return None
-    polyB_g = sd.grow_region(chA, chB, m["M"], polyB)
-    polyA_g = sd.grow_region(chB, chA, Minv, polyA)
-    if polyB_g is not None:
-        polyB = polyB_g
-    if polyA_g is not None:
-        polyA = polyA_g
+    ncc, rank = sd.structure_correlations(
+        chA, chB, m["M"], polyB,
+        exclude=None if maskB is None else (maskB == 0))
+    level, _ = ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)
+    grown = None
+    if level == ccm.VERIFIED:
+        polyB_g = sd.grow_region(chA, chB, m["M"], polyB)
+        polyA_g = sd.grow_region(chB, chA, Minv, polyA)
+        grown = polyB_g is not None or polyA_g is not None
+        if polyB_g is not None:
+            polyB = polyB_g
+        if polyA_g is not None:
+            polyA = polyA_g
     inl = m["inlier_mask"]
     p1, p2 = m["p1"][inl], m["p2"][inl]
     step = max(1, len(p1) // 300)
@@ -452,57 +498,78 @@ def similar_pair(fa: tuple, fb: tuple, min_inliers: int = 16) -> dict | None:
                 matrix=np.asarray(m["M"]).tolist(),
                 poly_a=[[float(v) for v in p] for p in polyA],
                 poly_b=[[float(v) for v in p] for p in polyB],
+                region_grown=grown,
                 matches_sample=[[float(a[0]), float(a[1]), float(b[0]), float(b[1])]
                                 for a, b in zip(p1[::step], p2[::step])][:300])
 
 
-def detect_similar(records: list[dict], feats: dict, full_pair_cap: int = 60,
-                   dhash_thr: int = 24) -> list[dict]:
-    """文件内两两 + 跨文件两两。>cap 对时 dHash 预筛（同尺寸或海明距小者入池）。"""
-    out = []
+def candidate_pairs(records: list[dict], feats: dict, cfg: dict):
+    """候选生成·暴力策略（两层）：
+    exact —— 全部资产对的内容哈希比对（O(n²) 字符串比较，低信息图同样
+             参与身份判定：规格"只保留全局特征"=哈希层仍可用）；
+    verify —— 仅对双方都有局部特征的资产对枚举，超过 full_pair_cap 对时
+             dHash 预筛（同文件/同尺寸/海明距 ≤ dhash_thr 入池）。
+    哈希/全局层只产候选、不做结论——verified 一律出自 similar_pair 终验。
+    阶段 4 的索引投票策略与本函数同接口互换（ARCHITECTURE.md §3.2/§3.3）。"""
+    cand = cfg["candidates"]
     ids = [r["id"] for r in records if r["id"] in feats]
     for r in records:
-        r.setdefault("dhash", _dhash(_imread_any(Path(r["path"]))) if True else 0)
-    pairs = []
+        r.setdefault("dhash", ccf.dhash(_imread_any(Path(r["path"]))))
     by_id = {r["id"]: r for r in records}
+    all_ids = [r["id"] for r in records]
+    exact_pairs = []
+    for i, a in enumerate(all_ids):
+        for b in all_ids[i + 1:]:
+            if by_id[a]["md5"] == by_id[b]["md5"]:
+                exact_pairs.append(
+                    (a, b, by_id[a]["src_file"] == by_id[b]["src_file"]))
+    pairs = []
     for i, a in enumerate(ids):
         for b in ids[i + 1:]:
-            same_file = by_id[a]["src_file"] == by_id[b]["src_file"]
-            pairs.append((a, b, same_file))
-    if len(pairs) > full_pair_cap:
+            if by_id[a]["md5"] == by_id[b]["md5"]:
+                continue        # 身份对已在 exact 层报告
+            pairs.append((a, b, by_id[a]["src_file"] == by_id[b]["src_file"]))
+    if len(pairs) > cand["full_pair_cap"]:
         pruned = []
         for a, b, same in pairs:
             ra, rb = by_id[a], by_id[b]
             same_dims = (ra["width"], ra["height"]) == (rb["width"], rb["height"])
-            ham = _hamming(ra["dhash"], rb["dhash"])
-            if same_file or same_dims or ham <= dhash_thr:
+            if same or same_dims or _hamming(ra["dhash"], rb["dhash"]) <= cand["dhash_thr"]:
                 pruned.append((a, b, same))
-        emit("info", 0, f"图片对 {len(pairs)} 超过 {full_pair_cap}，dHash 预筛后 "
-                        f"{len(pruned)} 对进入 SIFT 验证")
+        emit("info", 0, f"图片对 {len(pairs)} 超过 {cand['full_pair_cap']}，"
+                        f"dHash 预筛后 {len(pruned)} 对进入 SIFT 验证")
         pairs = pruned
-    md5_seen = set()
-    for a, b, same_file in pairs:
+    return exact_pairs, pairs, by_id
+
+
+def detect_similar(records: list[dict], feats: dict, cfg: dict) -> list[dict]:
+    """文件内两两 + 跨文件两两：candidate_pairs（exact + 暴力两层）→
+    similar_pair 终验。输出统一 MatchResult(kind=cross)：exact 身份 /
+    verified / 几何近失 rejected。阈值全部来自 cfg。"""
+    v = cfg["verify"]
+    out = []
+    exact_pairs, verify_pairs, by_id = candidate_pairs(records, feats, cfg)
+    for a, b, same_file in exact_pairs:
         ra, rb = by_id[a], by_id[b]
-        if ra["md5"] == rb["md5"]:
-            key = (min(a, b), max(a, b))
-            if key in md5_seen:
-                continue
-            md5_seen.add(key)
-            out.append(dict(a_id=a, b_id=b, same_file=same_file, exact=True,
-                            note="逐字节相同", inliers=0, ncc=1.0, rank=1.0,
-                            overlap_a=1.0, overlap_b=1.0, model="md5",
-                            variant="direct",
-                            poly_a=[[0, 0], [ra["width"], 0],
-                                    [ra["width"], ra["height"]], [0, ra["height"]]],
-                            poly_b=[[0, 0], [rb["width"], 0],
-                                    [rb["width"], rb["height"]], [0, rb["height"]]],
-                            matches_sample=[]))
-            continue
-        res = similar_pair(feats[a], feats[b])
+        out.append(ccm.make_exact_match(
+            "cross", ccm.make_side(a), ccm.make_side(b),
+            ra["width"], ra["height"], rb["width"], rb["height"],
+            same_file=same_file, result_id=f"s{len(out)}"))
+    for a, b, same_file in verify_pairs:
+        res = similar_pair(feats[a], feats[b], v["min_inliers"],
+                           v["ncc_thr"], v["rank_offset"])
         if res is None:
             continue
-        res.update(a_id=a, b_id=b, same_file=same_file, exact=False)
-        out.append(res)
+        out.append(ccm.make_match(
+            "cross", ccm.make_side(a), ccm.make_side(b),
+            model=res["model"], variant=res["variant"], matrix=res["matrix"],
+            inliers=res["inliers"], ncc=res["ncc"], rank_ncc=res["rank"],
+            poly_a=res["poly_a"], poly_b=res["poly_b"],
+            overlap_frac_a=res["overlap_a"], overlap_frac_b=res["overlap_b"],
+            region_grown=res["region_grown"],
+            matches_sample=res["matches_sample"], same_file=same_file,
+            result_id=f"s{len(out)}",
+            ncc_thr=v["ncc_thr"], rank_offset=v["rank_offset"]))
     return out
 
 
@@ -517,58 +584,124 @@ def main():
     ap.add_argument("--modes", default="intra,simil,forensic",
                     help="逗号分隔: intra,simil,forensic")
     ap.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
-    ap.add_argument("--min-inliers", type=int, default=16)
-    ap.add_argument("--ncc-thr", type=float, default=0.8,
-                    help="像素验证 NCC 门槛（检出筛选，人为可调）")
-    ap.add_argument("--db", help="特征库目录（配合 --index / --db-query）")
-    ap.add_argument("--index", help="特征库入库：文件或目录")
+    ap.add_argument("--min-inliers", type=int, default=None,
+                    help="几何簇最小内点数（缺省取配置 verify.min_inliers）")
+    ap.add_argument("--ncc-thr", type=float, default=None,
+                    help="像素验证 NCC 门槛（缺省取配置 verify.ncc_thr；"
+                         "GUI 灵敏度控件经此覆盖，三路径同源）")
+    ap.add_argument("--db", help="特征库目录（来源单元库 v2，配合下列库命令）")
+    ap.add_argument("--index", help="[兼容别名] 等价 --db-import")
+    ap.add_argument("--db-import", help="建库导入：文件/目录（一次导入=一个"
+                                        "来源单元；--source-id 则追加既有来源）")
+    ap.add_argument("--source-name", help="新建来源单元的名称")
+    ap.add_argument("--source-id", help="追加导入的目标来源单元 id")
+    ap.add_argument("--db-sources", action="store_true", help="列出来源单元")
+    ap.add_argument("--db-source-detail", help="来源详情：图片列表（GUI 网格）")
+    ap.add_argument("--db-remove", help="删除来源单元（仅删该来源，其他不受影响）")
+    ap.add_argument("--db-verify", action="store_true", help="库一致性校验")
     ap.add_argument("--db-query", help="特征库以图查重：图片路径")
-    ap.add_argument("--top-k", type=int, default=8)
+    ap.add_argument("--top-k", type=int, default=None,
+                    help="缺省取配置 candidates.top_k")
+    ap.add_argument("--config", help="TOML 配置文件（阈值外置；"
+                                     "--write-config 生成模板）")
+    ap.add_argument("--write-config", help="生成配置模板到指定路径并退出")
     args = ap.parse_args()
+
+    if args.write_config:
+        p = ccc.write_template(args.write_config)
+        od = Path(args.outdir)
+        od.mkdir(parents=True, exist_ok=True)
+        (od / "results.json").write_text(
+            json.dumps(dict(version=ccm.SCHEMA_VERSION, mode="write-config",
+                            path=str(p)), ensure_ascii=False), encoding="utf-8")
+        print(f"[配置] 模板已写入 {p}")
+        return
+
+    # 配置装载：内置默认 ← TOML 文件 ← CLI/GUI 显式覆盖（阶段 2，§7）
+    cfg = ccc.load_config(args.config)
+    if args.ncc_thr is not None:
+        cfg["verify"]["ncc_thr"] = args.ncc_thr
+    if args.min_inliers is not None:
+        cfg["verify"]["min_inliers"] = args.min_inliers
+    v = cfg["verify"]
 
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    # ---------------- 特征库模式（入库 / 以图查重），委托 copycatch_db
-    if args.index or args.db_query:
+    # ---------------- 特征库模式（来源单元库 v2，委托 cc_library）
+    db_op = (args.db_import or args.index or args.db_query or args.db_sources
+             or args.db_source_detail or args.db_remove or args.db_verify)
+    if db_op:
         if not args.db:
             raise SystemExit("特征库操作需要 --db <库目录>")
-        import copycatch_db as cdb
-        store = cdb.FeatureStore(Path(args.db))
-        if args.index:
-            src = Path(args.index).resolve()
-            srcs = ([q for q in sorted(src.rglob("*")) if q.is_file()
-                     and q.suffix.lower() in (IMG_EXTS | set(ZIP_DOC_EXTS)
-                                              | {".pdf", ".doc", ".ppt", ".xls"})]
-                    if src.is_dir() else [src])
-            added = 0
-            for i, s in enumerate(srcs, 1):
-                emit("stage", i / max(len(srcs) + 1, 1),
-                     f"入库 {i}/{len(srcs)}: {s.name}")
-                added += store.add_file(s)
-            with store.meta.conn:
-                n_img = store.meta.conn.execute(
-                    "SELECT COUNT(*) FROM images").fetchone()[0]
-                n_feat = store.meta.conn.execute(
-                    "SELECT COUNT(*) FROM features").fetchone()[0]
-            stats = dict(added=added, images=n_img, features=n_feat,
-                         shards=len(store.shards))
+        from cc_library import Library
+        lib = Library(Path(args.db), cfg=cfg)
+        snap = ccc.snapshot(cfg, args.config) | {"device": args.device}
+        if args.db_import or args.index:
+            target = args.db_import or args.index
+            summary = lib.import_input(target, name=args.source_name,
+                                       target_source_id=args.source_id)
+            env = ccm.envelope("library-build", target, config_snapshot=snap,
+                               assets=[], matches=[],
+                               stats=summary | dict(
+                                   sources_list=lib.list_sources()))
             (outdir / "results.json").write_text(
-                json.dumps(stats, ensure_ascii=False, indent=1), encoding="utf-8")
+                json.dumps(env, ensure_ascii=False, indent=1), encoding="utf-8")
             emit("done", 1.0,
-                 f"新增 {added} 张图；库内共 {n_img} 图 / {n_feat} 特征 / "
-                 f"{len(store.shards)} 分片")
+                 f"来源 {summary['source_id']} 新增 {summary['added']} 张图；"
+                 f"库内共 {summary['sources']} 来源 / {summary['images']} 图 / "
+                 f"{summary['features']} 特征")
+            return
+        if args.db_sources:
+            env = ccm.envelope("library-sources", args.db,
+                               config_snapshot=snap, assets=[], matches=[],
+                               stats=lib.stats(),
+                               sources=lib.list_sources())
+            (outdir / "results.json").write_text(
+                json.dumps(env, ensure_ascii=False, indent=1), encoding="utf-8")
+            emit("done", 1.0, str(outdir / "results.json"))
+            return
+        if args.db_source_detail:
+            env = ccm.envelope("library-source-detail", args.db,
+                               config_snapshot=snap, assets=[], matches=[],
+                               stats=lib.stats(),
+                               detail=lib.source_detail(args.db_source_detail))
+            (outdir / "results.json").write_text(
+                json.dumps(env, ensure_ascii=False, indent=1), encoding="utf-8")
+            emit("done", 1.0, str(outdir / "results.json"))
+            return
+        if args.db_remove:
+            summary = lib.remove_source(args.db_remove)
+            env = ccm.envelope("library-remove", args.db,
+                               config_snapshot=snap, assets=[], matches=[],
+                               stats=summary)
+            (outdir / "results.json").write_text(
+                json.dumps(env, ensure_ascii=False, indent=1), encoding="utf-8")
+            emit("done", 1.0,
+                 f"已删除来源 {summary['removed']}；剩余 {summary['sources']} "
+                 f"来源 / {summary['images']} 图")
+            return
+        if args.db_verify:
+            report = lib.verify()
+            env = ccm.envelope("library-verify", args.db,
+                               config_snapshot=snap, assets=[], matches=[],
+                               stats=report)
+            (outdir / "results.json").write_text(
+                json.dumps(env, ensure_ascii=False, indent=1), encoding="utf-8")
+            emit("done", 1.0, f"校验完成：{len(report['problems'])} 个问题")
             return
         if args.db_query:
             emit("stage", 0.05, "提取查询图特征并检索…")
-            r = store.search(Path(args.db_query), args.top_k)
+            r = lib.search(Path(args.db_query), args.top_k,
+                           ncc_thr=v["ncc_thr"],
+                           min_inliers=v["min_inliers"])
             (outdir / "results.json").write_text(
                 json.dumps(r, ensure_ascii=False, indent=1), encoding="utf-8")
             emit("done", 1.0, str(outdir / "results.json"))
             return
 
     if not args.input:
-        ap.error("需要 --input（检测）或 --index/--db-query（特征库）")
+        ap.error("需要 --input（检测）或库命令（--db-import/--db-query 等）")
     modes = set(args.modes.split(","))
     input_path = Path(args.input)
     model_dir = _HERE / "models"
@@ -596,46 +729,77 @@ def main():
              f"{src.name}: 抽取 {len(recs)} 张图")
     emit("stage", 0.15, f"共 {len(records)} 张图片进入检测")
 
-    result = dict(version="1.0", input=str(input_path),
-                  images=records, similar=[], intra=[], forensic=[],
-                  stats=dict(sources=len(srcs), images=len(records)))
+    # 会话报告封皮（schema v2）：生效配置整体快照入报告，任何一次运行
+    # 可复现；assets 在检测后组装（natural_ratio 由特征阶段写回记录）
+    result = ccm.envelope(
+        "session", input_path,
+        config_snapshot=ccc.snapshot(cfg, args.config) | {
+            "modes": sorted(modes), "device": args.device},
+        assets=[], matches=[], flags=[])
+    result["stats"].update(sources=len(srcs), images=len(records))
 
-    # 3. 图片内重复
+    # 2b. 掩膜预处理趟（intra/simil 需要；forensic-only 跳过省时）
+    mask_store: dict[int, dict] = {}
+    if ("intra" in modes or "simil" in modes) and records:
+        emit("stage", 0.15, "自然图像掩膜…")
+        mask_store = _mask_pass(records, cfg)
+        result["stats"]["low_info"] = sum(
+            1 for r in records if r.get("low_info"))
+
+    # 3. 图片内重复（whole 全套管线 + 扩展掩膜注入 → 统一 MatchResult；
+    #    低信息图跳过局部自匹配——图表/文本类内容无局部特征可验；
+    #    未过闸簇保留为 rejected，GUI 默认折叠，便于灵敏度调参）
     if "intra" in modes and records:
         for i, r in enumerate(records):
             emit("stage", 0.15 + 0.45 * (i + 1) / len(records),
                  f"图片内重复检测 {i + 1}/{len(records)}: {r['name']}")
+            if r.get("low_info"):
+                continue
+            entry = mask_store.get(r["id"])
+            mask = _unpack_mask(entry) if entry else None
             try:
                 rep = sd.detect_whole(Path(r["path"]),
                                       outdir / "intra" / f"img{r['id']}",
-                                      args.min_inliers, make_views=False,
+                                      v["min_inliers"], make_views=False,
                                       device=args.device,
-                                      ncc_thr=args.ncc_thr)
-                pairs = [p for p in rep["pairs"] if p["verified"]]
-                result["intra"].append(dict(image_id=r["id"],
-                                            n_clusters=len(pairs), pairs=pairs))
+                                      ncc_thr=v["ncc_thr"], mask=mask)
+                side = ccm.make_side(r["id"])
+                for p in rep["pairs"]:
+                    result["matches"].append(ccm.make_intra_match(
+                        side, p, v["ncc_thr"],
+                        result_id=f"i{r['id']}_{p.get('cluster')}"))
             except SystemExit:
                 continue
-        result["stats"]["intra_images_with_dup"] = sum(
-            1 for x in result["intra"] if x["n_clusters"] > 0)
+        result["stats"]["intra_images_with_dup"] = len({
+            m["side_a"]["asset_id"] for m in result["matches"]
+            if m["kind"] == "intra" and m["verdict"]["level"] == ccm.VERIFIED})
 
-    # 4. 图片间相似（文件内 + 跨文件）
+    # 4. 图片间相似（文件内 + 跨文件）——与图内共用同一套阈值与掩膜
     if "simil" in modes and len(records) >= 2:
         emit("stage", 0.62, "提取相似比对特征…")
-        feats = _feature_cache(records)
-        result["similar"] = detect_similar(records, feats)
-        result["stats"]["similar_pairs"] = len(result["similar"])
-        result["stats"]["similar_exact"] = sum(1 for s in result["similar"] if s.get("exact"))
-        emit("stage", 0.85, f"相似/同源图片对 {len(result['similar'])}")
+        feats = _feature_cache(records, cfg, mask_store)
+        n0 = len(result["matches"])
+        result["matches"].extend(detect_similar(records, feats, cfg))
+        emit("stage", 0.85,
+             f"相似/同源图片对 {len(result['matches']) - n0}")
 
-    # 5. 取证
+    # 5. 取证（单图标记，结构独立于 MatchResult）
     if "forensic" in modes and records:
         for i, r in enumerate(records):
             emit("stage", 0.85 + 0.14 * (i + 1) / len(records),
                  f"取证分析 {i + 1}/{len(records)}: {r['name']}")
-            result["forensic"].append(forensic_analyze(r, outdir, model_dir))
-        result["stats"]["forensic_flagged"] = sum(
-            1 for f in result["forensic"] if f["suspicious"])
+            fa = forensic_analyze(r, outdir, model_dir)
+            fa["asset_id"] = fa.pop("image_id")
+            result["flags"].append(fa)
+
+    result["stats"].update(
+        ccm.match_stats(result["matches"], result["flags"]))
+    result["stats"]["intra_clusters"] = sum(
+        1 for m in result["matches"]
+        if m["kind"] == "intra" and m["verdict"]["level"] == ccm.VERIFIED)
+    # 资产清单最后组装：natural_ratio 已由特征阶段写回（simil 关时为 null，
+    # 阶段 3 掩膜扩展后对所有资产常备计算）
+    result["assets"].extend(ccm.asset_json(r) for r in records)
 
     (outdir / "results.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")

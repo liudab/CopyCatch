@@ -228,6 +228,27 @@ NCC=0.055；"相似但非复制"纹理在 0.6 以下。0.8 门槛两侧留有充
   命中即膨胀 9×9 成块。全向量化（stats 数组条件 + LUT 一次 gather +
   bincount 判 max(dt)<8），5763×5600 图 0.8s（逐组件循环版要 688s，T 见 §5）。
 
+**①b 扩展自然图像掩膜（2026-09-27 阶段 3，`cc_features.natural_mask`）**
+在 ① 之上叠加两类新排除，并给出低信息判定（图表/文本类内容为主 → 只保留
+哈希/全局层；引擎侧 detect_whole(mask=…) 注入、图间 sift_match(maskA/maskB)
+关键点过滤 + NCC exclude、库入库/查询同源）：
+- **内部平坦区（中性）**：下采样 ≤2048 分析图上 16px 块内灰度 std<2.0 →
+  2×2 块开运算（保护 ≤32px 小平滑物体——荧光小亮斑，T20）→ 记账时再
+  膨胀 1 块扣除边界假框（膨胀绝不进 keep，T20）。平坦区不计入低信息判定
+  ——黑底荧光图的黑色是真实图像的正常结构；
+- **规则长直线（覆盖物）**：Canny+HoughLinesP，长度 ≥ max(25%·最大边,
+  120px) 沿线 7px 排除带（坐标轴/表格线/图框；3×3 膨胀）；
+- **低信息判定（双条件）**：content_ratio = 厚实自然区/(厚实自然区+覆盖物)
+  < 0.15 且 强结构像素（keep 内 |Laplacian|>8）< 8000；或内容区 < 1e4 px。
+  厚实区=对 (keep−平坦膨胀记账带) 腐蚀 4px——细笔画/抗锯齿残渣/块网格
+  边界假框消失，成片信号存活（T22：稀疏点状荧光 content_ratio 仅 0.03 但
+  强结构 2.3 万 px，单看占比会整图误杀——图片3 曾因此丢唯一真簇）。
+- **实测**：合成掩膜测试 11/11（柱状/折线/表格/UI 判低信息且关键点压制，
+  自然图保留 96-100%，荧光不误判）；真实基线 图片1 19≥18 簇（无掩膜全
+  保留、多数内点/NCC 三位小数一致）、图片2 12=12、图片3 1=1（逐位一致）、
+  图片10 9=9（含 mirror_h）；已知保守局限：细长弯曲笔画（折线图曲线）
+  保留在 keep 中——整图仍判低信息，混合图中由 NCC 闸兜底。
+
 **② 通道选择**：gray/B/G/R 按拉普拉斯 std 取**前 3**。只取前 2 会整通道
 漏检信号所在通道（图片1 的 NeuN 绿信号曾因此整图模式漏检，面板级同一对
 698/711 内点 NCC 0.977——与亮度无关）。跨通道配对（B→G 等）同时召回换色副本。
@@ -362,6 +383,12 @@ P90 结构选点、掩码 erode 2px、exclude=keep==0 不采样不进分位数�
 
 ## 4. 参数表
 
+> 2026-09-27 起，引擎与特征库的全部阈值外置到 TOML 配置文件
+> （`--config <路径>`；`--write-config <路径>` 生成带注释模板；
+> 装载顺序=内置默认 ← 配置文件 ← CLI/GUI 显式覆盖）。默认值与下表
+> 一致；每次运行的生效配置整体写入 results.json 的 config_snapshot。
+> 下表保留作为"默认值为什么是这个"的档案。
+
 | 参数 | 默认 | 说明 / 调整方向 |
 |---|---|---|
 | `--min-inliers` | 16（GUI 可调 8-64） | 几何簇最小内点数；降低=更灵敏（噪声风险增加）。历史上 12 曾因 FLANN 近似抖动翻车，精确 KNN+固定种子后已可控 |
@@ -403,7 +430,10 @@ P90 结构选点、掩码 erode 2px、exclude=keep==0 不采样不进分位数�
 | T16 | 图片2 DAPI 行：面板匹配 109 内点但 NCC=0.066 | 核点云自相似，几何召回锁到"内点不少但逐像素不相关"的错误共识（阶梯早停先到先得） | NCC 验证层拦截（未误报）；子区尺度复核可确认真重复（框选子区 NCC 0.86）——自相似点云上的已知局限 |
 | T17 | 图片1：NeuN 跨列对整图模式漏检（面板级 698/711 内点 NCC 0.977） | 整图通道按方差只取前 2（R、B），绿信号整通道没参与匹配——与亮度无关（SIFT 抗线性亮度差、NCC 抗线性对比度差） | 通道取前 3；非线性色调差由 Spearman 双闸兜底。图片2 同步受益：verified 1→6 个（均为列1↔列2 各行重复） |
 | T18 | 图片1：NeuN 跨列对捆绑簇 NCC 0.695 被拒（按行分裂后 0.986） | 多行重复捆进一个全局变换：各行裁剪偏移差 < RANSAC 容差，几何全对、像素错位 | 拒绝簇按内点主轴对半分、各自重拟合复验（§3.8-7）；对父簇重跑 RANSAC 无效（只会原样重现） |
-| T19 | 图片1：DAPI 真簇在 GUI(exe) 路径时隐时现，直读路径正常 | 两个叠加根因：①exe 抽图走 IMREAD_COLOR 丢弃 alpha——RGBA 原图的排除掩码依赖 alpha>8，掩码漂移使特征集改变；②线程池并行下 OpenCV RANSAC 的线程局部 RNG 状态不定，迭代抽簇级联不同，真簇被巨簇吸收 | ①抽图全程 IMREAD_UNCHANGED 保 alpha（媒体副本写 RGBA PNG）；②匹配作业串行 + cv2.setRNGSeed 固定种子——端到端确定性（直读/python/exe 三路径同图同结果，图片1 两连跑 verified 行 md5 相同，DAPI 簇 86 内点/NCC 0.985 稳定在列） |
+| T19 | 图片1：DAPI 真簇在 GUI(exe) 路径时隐时现，直读路径正常 | 两个叠加根因：①exe 抽图走 IMREAD_COLOR 丢弃 alpha——RGBA 原图的排除掩码依赖 alpha>8，掩膜漂移使特征集改变；②线程池并行下 OpenCV RANSAC 的线程局部 RNG 状态不定，迭代抽簇级联不同，真簇被巨簇吸收 | ①抽图全程 IMREAD_UNCHANGED 保 alpha（媒体副本写 RGBA PNG）；②匹配作业串行 + cv2.setRNGSeed 固定种子——端到端确定性（直读/python/exe 三路径同图同结果，图片1 两连跑 verified 行 md5 相同，DAPI 簇 86 内点/NCC 0.985 稳定在列） |
+| T20 | 扩展掩膜平坦区"膨胀 1 块吸收边界假框"后：图片1 18→14 簇、图片3 整图误判低信息丢唯一真簇 | 平坦区膨胀会误杀黑底旁的真实信号斑（荧光信号天然紧邻大片黑底平坦区）；块网格边界假框只是记账问题（16px 宽假框虚增"厚实自然区"，UI content_ratio 被抬到 0.37） | 膨胀只用于记账带（thick 计算时扣除），绝不进 keep；小平滑物体靠 2×2 块开运算保护（≤2 块=32px 见方的物体不算平坦） |
+| T21 | 图表块判据（平坦+0°/90° 定向+低纹理）上线后图片1 丢簇 | 该判据在合成柱状/折线/表格图上**从不触发**（柱条被平坦规则挡、边界块 \|Laplacian\| 超阈），却在荧光图上边缘误触发（定向占比 0.56 vs 阈值 0.55）且 64px 膨胀连带误吃信号——纯害无益 | 删除图表块规则；图表类掩膜由 平坦+长直线+文字 三规则完整覆盖（cc_masktest 实证 11/11）。判据设计先在正负样本上量化分离度再上线 |
+| T22 | 图片3（稀疏点状 DAPI）content_ratio=0.03 被判低信息，intra 整图跳过 | 孤立小亮斑被文字规则误分类为覆盖物，稀疏信号使厚实自然区占比极低；但该图有 2.3 万强结构像素、真簇 NCC 0.95——"占比低"≠"无信息" | 低信息判定双条件：content_ratio<0.15 **且** 强结构像素（\|Laplacian\|>8 ∧ keep）<8000。实测分离度：图表/UI 0-3k，自然/荧光 22k-4M |
 
 ## 6. 验证方法（复刻后必须全绿）
 
@@ -483,9 +513,14 @@ SuperPoint（torch），见 §8 升级路径。
 
 - **已覆盖**：平移、缩放（≥0.85× 实测）、旋转（SIFT 旋转不变 + 单应）、水平/垂直
   镜像、线性变色、线性对比度/亮度变化。
+- **小重叠（15% 硬指标，2026-09-27 已系统测试）**：`cc_hardtest.py`——
+  20%/15% 平移、15% 镜像 全 PASS（内点 164-304、NCC≥0.999）；压力项
+  15% 名义 × 0.85²缩放（有效 ≈10.8%）也 PASS（内点 123、NCC 0.9995）。
+  走完整生产路径（引擎+扩展掩膜+双闸）。教训：合成纹理必须归一化到
+  全量程（零均值噪声直接裁剪会整幅贴画布底色，底色规则吃掉 85% 面板
+  像素——首轮全挂的根因）。
 - **未覆盖 / 弱项**：强非线性调色曲线、严重 JPEG 重压缩损伤、几乎无纹理的平坦区
-  （结构像素 <300 直接拒判）、极小重叠（<15% 未系统测试——这正是项目 15% 硬指标
-  的主战场，重建主流程时需补测）。
+  （结构像素 <300 直接拒判）、<10% 重叠未测试。
 - **升级路径**：SuperPoint+LightGlue 学习型匹配器。权重已在本机
   `~/.cache/torch/hub/checkpoints/`（superpoint_v1.pth、
   superpoint_lightglue_v0-1_arxiv.pth，注意缓存文件名规则），torch 需重装
@@ -522,48 +557,64 @@ SuperPoint（torch），见 §8 升级路径。
 ## 10. GUI（Electron，2026-09-26）
 
 `app/`：Electron 33 + 原生 JS renderer（无框架）。main 进程 spawn 检测引擎
-（优先 `dist/copycatch_engine.exe`——PyInstaller 单文件 86MB、KNN 走 CPU
-FLANN；缺省回退 `python copycatch_engine.py`，支持 `--device auto` GPU 精确
+（优先 `dist/copycatch_engine.exe`——PyInstaller 单文件、KNN 走 CPU 精确
+GEMM；缺省回退 `python copycatch_engine.py`，支持 `--device auto` GPU 精确
 KNN）。引擎 `copycatch_engine.py`：输入文件/目录 → 抽图（图片直读；
 docx/pptx/xlsx zip 媒体流；PDF=PyMuPDF；doc/ppt/xls=二进制 JPEG/PNG 流
 签名扫描）→ 三类检测（intra=detect_whole 全套；simil=文件内+跨文件
 SIFT+双闸验证+区域增长，>60 对 dHash 预筛、SHA-256 逐字节相同捷径；
 forensic=ELA/噪声残差/JPEG 重压缩曲线/频域周期峰/EXIF·XMP·C2PA 元数据，
-AI 深度模型接口预留 models/）→ `results.json`（含多边形坐标与 ≤300 对
-抽样特征点）+ stdout JSON-lines 进度。renderer：三个结果页 + canvas 叠加
+AI 深度模型接口预留 models/）→ `results.json`（schema v2：统一
+MatchResult——相似度原始分数/内点/变换类型/双向区域框/verdict 三态+原因；
+资产带 ProbeLocator 追溯；config_snapshot 记录本次全部阈值，可复现）+
+stdout JSON-lines 进度。renderer：三个结果页 + canvas 叠加
 视图（源区蓝/重复区红半透明多边形 + 每对特征点同色半透明连线，拖拽平移
 滚轮缩放，线/多边形/点可开关）。数值类取证 flag 仅保留 conf≥0.3，分类
 标签（AI 生成器/C2PA/PS 软件）恒保留；置信度截断 [0,1]。
-已知：CPU FLANN 路径的簇数因 KD-tree 随机化逐次有波动（GPU 精确 KNN 更稳），
-关键对（内点>100）稳定。
+**灵敏度自定义（2026-09-27 全路径贯通）**：GUI 顶栏 NCC 阈值 / 最小内点
+对图内、图间、特征库检索三条路径同等生效（--ncc-thr/--min-inliers 透传
+similar_pair 与 FeatureStore.search；此前图间/检索闸硬编码 0.8）。
+未过闸的"几何近失对"保留在 matches（level=rejected + 原始分数与原因），
+GUI 默认折叠只显示条数——调阈值时能看到差多远。
 
-## 11. 特征库检索（copycatch_db.py，2026-09-26）
+## 11. 特征库检索（cc_library.py 来源单元库 v2，2026-09-27 阶段 4）
 
-矩阵式局部特征存储 + 以图查重，算法层零改动（本模块只做候选召回，终验仍走
-§3.5/§3.7/§3.7b 全套闸）。
+矩阵式局部特征存储 + 以图查重 + **来源单元物理分区**（ARCHITECTURE.md §3.1）。
+算法层零改动（本模块只做候选召回，终验仍走 §3.5/§3.7/§3.7b 全套闸）。
 
-**无限扩展架构（水平分片 map-reduce）**：`db_dir/meta.sqlite`（元数据，SQL
-文本固定 + `?` 绑定，批量映射走临时表 JOIN）+ `shards/shard_NNNN/`
-（vectors.f16 追加写 + ids.i64，O(1) 追加、memmap 读）。每分片上限
-SHARD_MAX=2M 向量，写满自动开新分片——分片数无上限，容量只受磁盘限制。
-faiss 可用则内存建 IndexIDMap2+FlatIP（精确余弦），缺失退化为 numpy 分块
-暴力（同接口）。查询 = 逐分片并行 ANN（map）→ 按 image_id 投票聚合
-（reduce）→ top-K 终验。
+**目录布局**（删除来源=删目录+清哈希行，其他来源零接触）：
+`library.json`（清单缓存：来源摘要 + next_image_id 权威单调分配不回收）
++ `global/hashes.sqlite`（(sha256, source_id) 联合唯一——跨来源同图并存，
+同一图被多个文献引用各自可追溯）+ `sources/<source_id>/{source.json
+(元数据+图片清单含 ProbeLocator/low_info), vectors/shard_NNNN/
+(vectors.f16 + imgids.i64——特征→全局 image_id 直接映射，投票免查表，
+取代旧版 sqlite features 表), media/(保 alpha 像素副本，库自足)}。
+一次导入=一个来源单元（或 --source-id 追加）；来源内 sha 幂等。
+旧版 meta.sqlite+全局分片格式已退役（copycatch_db.py 删除，2026-09-27）。
 
-**召回漏斗**：①SHA-256 唯一索引精确重复（幂等入库）；②ANN 余弦≥0.90 命中
-按图计票（局部复制天然贡献成簇票）；③票数≥8 的 top-K 走 _verify_pair
-（与引擎 similar_pair 同闸，输出多边形+matches_sample，GUI 可视化通吃）。
+**入库**：扩展自然图像掩膜（§3.8-①b，含 alpha）→ B/G/R 三通道各截响应前
+3000 描述子（L2 归一化）；**低信息图只存哈希/全局层（n_desc=0），exact
+身份仍可命中**。镜像靠查询侧翻转原生重提取；跨换色靠三通道。
 
-**入库特征**：B/G/R 三通道（std≥5）各截响应前 3000 描述子（128 维 L2 归一化）
-+ 关键点坐标/尺度/响应；exclusion_mask 先滤文字/底色（库内无噪声特征）。
-跨换色靠三通道入库；镜像靠查询侧翻转重提取再搜。
+**召回漏斗**：①SHA-256 精确（同图多来源→每来源一条 identity，self_hit）；
+②逐来源分片并行 ANN（faiss FlatIP / numpy 分块暴力，余弦≥0.90）→ 按
+(查询特征, 图) 对去重计票（每特征一票，防单特征多向量灌票）→ 全局
+image_id 合并；③票数≥8 的 top-K 终验——复用引擎 similar_pair（扩展掩膜
+maskA/maskB + exclude + 镜像调度 + 区域增长 + 阈值同源可调），输出
+MatchResult(kind=library)，命中侧内联资产带完整追溯链
+source_unit → 文件 → 页/媒体名 → 区域。
 
-**实测（8 源 54 图 16.7 万特征，146MB）**：局部裁剪 400×350 查询 → ANN
-711ms 命中 来源图片2（3322 票 vs 次名 1708），终验 NCC 0.954、定位局部
-= 图片2 的 22.3% 区域；全图查询 SHA 命中 + 自身 score 1.0；入库自动 SHA
-去重（docx 内嵌与图片1 相同的图被跳过）。注意 54 图小库下全图查询 ANN
-10.8s 是查询侧 9000 描述子 × 全库精确 FlatIP 所致——库大后按 §升级路径
-换 IVF-PQ（k=24 的 probe 数远小于全库），反而更快。
+**实测（双来源 6 图 2.8 万特征）**：全图查询 图片2（两来源各一份）→
+2 条 exact + 2 条 verified 自命中（9771 内点 NCC 1.0，票 11203），
+ANN 849ms；裁剪查询 → 双来源各 1 条 verified（1546/1547 内点 NCC 1.0，
+定位库图 46.3% 区域）；删除来源 A 后校验 0 问题、来源 B 查询结果不变，
+next_image_id 不回收；manifest 丢失可由扫描重建（next_image_id 取
+max(seen)+1 兜底）；追加导入幂等（重复文件新增 0）。
+
+**升级路径**：分片>50 万向量由 vectors.f16 重建 IVF-PQ（磁盘 1/16、检索
+提效一个量级，接口不变）；来源数无上限（逐来源扇出天然并行）；元数据
+可平移 PostgreSQL。Windows 坑：np.memmap 未释放会锁住文件——删除来源
+前必须先 close 全部 memmap（Shard.close()，实测 PermissionError 教训）。
 
 **升级路径**：分片>50 万向量由 vectors.f16 重建 IVF-PQ（磁盘 1/16、检索
 提效一个量级，接口不变）；元数据层可平移 PostgreSQL（SQL 全参数绑定）；

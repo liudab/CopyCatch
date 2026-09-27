@@ -3,7 +3,7 @@
 
 const $ = (sel) => document.querySelector(sel);
 const state = {
-  source: null, results: null, outdir: null, images: new Map(),
+  source: null, results: null, outdir: null, assets: new Map(),
   detail: null, running: false,
 };
 
@@ -11,14 +11,20 @@ const state = {
 
 function fmtPct(x) { return (x * 100).toFixed(1) + '%'; }
 
-function imgThumb(id, h = 130) {
-  const r = state.images.get(id);
-  if (!r) return '';
-  const ratio = r.width / r.height;
-  return `<img src="${api.mediaUrl(r.path)}" style="height:${h}px;width:${Math.min(50, Math.max(16, h * ratio / 4))}%">`;
+/* schema v2：SideView 取资产——会话侧 asset_id 指向 assets[]，
+   库内资产（检索命中侧）无会话 id，直接内联在 side.asset */
+function sideAsset(side) {
+  if (!side) return {};
+  if (side.asset_id != null && state.assets.has(side.asset_id)) {
+    return state.assets.get(side.asset_id);
+  }
+  return side.asset || {};
 }
-
-function rec(id) { return state.images.get(id) || {}; }
+const isExact = (m) => m.geometry && m.geometry.transform_type === 'identity';
+function matchesOf(kind, level) {
+  return ((state.results && state.results.matches) || []).filter((m) =>
+    m.kind === kind && (!level || (m.verdict && m.verdict.level === level)));
+}
 function shortName(p, n = 46) {
   const s = String(p).split(/[\\/]/).pop();
   return s.length > n ? s.slice(0, n - 6) + '…' + s.slice(-4) : s;
@@ -90,8 +96,8 @@ async function run() {
   }
   state.outdir = res.outdir;
   state.results = await api.readResults(res.resultsPath);
-  state.images.clear();
-  for (const im of state.results.images) state.images.set(im.id, im);
+  state.assets.clear();
+  for (const a of state.results.assets || []) state.assets.set(a.asset_id, a);
   renderAll();
 }
 
@@ -119,10 +125,12 @@ function renderAll() {
   $('#btn-outdir').hidden = false;
   $('#btn-outdir').onclick = () => api.openPath(state.outdir);
 
-  // 徽标
-  const nSim = R.similar.length;
-  const nIntra = R.intra.filter((x) => x.n_clusters > 0).length;
-  const nFor = R.forensic.filter((x) => x.suspicious).length;
+  // 徽标（v2：统一 matches 按 kind×level 统计）
+  const crossV = matchesOf('cross', 'verified');
+  const intraV = matchesOf('intra', 'verified');
+  const nSim = crossV.length;
+  const nIntra = new Set(intraV.map((m) => m.side_a.asset_id)).size;
+  const nFor = (R.flags || []).filter((f) => f.suspicious).length;
   $('#badge-similar').innerHTML = nSim ? `<span class="n">${nSim}</span>` : '';
   $('#badge-intra').innerHTML = nIntra ? `<span class="n">${nIntra}</span>` : '';
   $('#badge-forensic').innerHTML = nFor ? `<span class="n">${nFor}</span>` : '';
@@ -137,18 +145,22 @@ function renderAll() {
 function renderSidebar() {
   const bySrc = new Map();
   const flagged = new Set();
-  for (const s of state.results.similar) {
-    flagged.add(rec(s.a_id).src_file); flagged.add(rec(s.b_id).src_file);
+  for (const m of state.results.matches || []) {
+    if (m.verdict.level !== 'verified') continue;
+    for (const s of [m.side_a, m.side_b]) {
+      const a = sideAsset(s);
+      if (a.src_file) flagged.add(a.src_file);
+    }
   }
-  for (const x of state.results.intra) {
-    if (x.n_clusters > 0) flagged.add(rec(x.image_id).src_file);
+  for (const f of state.results.flags || []) {
+    if (f.suspicious) {
+      const a = state.assets.get(f.asset_id);
+      if (a) flagged.add(a.src_file);
+    }
   }
-  for (const f of state.results.forensic) {
-    if (f.suspicious) flagged.add(rec(f.image_id).src_file);
-  }
-  for (const im of state.results.images) {
-    if (!bySrc.has(im.src_file)) bySrc.set(im.src_file, []);
-    bySrc.get(im.src_file).push(im);
+  for (const a of state.results.assets || []) {
+    if (!bySrc.has(a.src_file)) bySrc.set(a.src_file, []);
+    bySrc.get(a.src_file).push(a);
   }
   const ul = $('#file-list');
   ul.innerHTML = '';
@@ -160,36 +172,55 @@ function renderSidebar() {
     li.textContent = `${isFlag ? '' : '○ '}${shortName(src, 24)} · ${imgs.length}图`;
     ul.appendChild(li);
   }
-  $('#side-count').textContent = `(${bySrc.size} 个 / ${state.results.images.length} 图)`;
+  $('#side-count').textContent =
+    `(${bySrc.size} 个 / ${(state.results.assets || []).length} 图)`;
 }
 
 /* ---------------------------------------------------------------- Tab: 相似 */
 
 function renderSimilar() {
   const box = $('#page-similar');
-  if (!state.results.similar.length) {
+  const all = matchesOf('cross');
+  const verified = all.filter((m) => m.verdict.level === 'verified');
+  if (!all.length) {
     box.innerHTML = '<div class="muted">未发现相似/同源图片对。</div>';
     return;
   }
-  box.innerHTML = '<div class="card-grid">' + state.results.similar.map((s, i) => `
+  let html = verified.length
+    ? '<div class="card-grid">' + verified.map((m, i) => {
+      const ra = sideAsset(m.side_a), rb = sideAsset(m.side_b);
+      return `
     <div class="card" data-i="${i}">
       <div class="thumbs">
-        <img src="${api.mediaUrl(rec(s.a_id).path)}">
-        <img src="${api.mediaUrl(rec(s.b_id).path)}">
+        <img src="${api.mediaUrl(ra.path)}">
+        <img src="${api.mediaUrl(rb.path)}">
       </div>
-      <div class="title">${shortName(rec(s.a_id).name, 20)} ⟷ ${shortName(rec(s.b_id).name, 20)}</div>
+      <div class="title">${shortName(ra.name, 20)} ⟷ ${shortName(rb.name, 20)}</div>
       <div class="meta">
-        <span class="badge ${s.exact ? 'red' : 'org'}">${s.exact ? '完全相同' : '同源 ' + fmtPct(s.overlap_b)}</span>
-        ${s.same_file ? '<span class="badge blu">文件内</span>' : '<span class="badge pur">跨文件</span>'}
-        ${s.exact ? '' : `<span>内点 ${s.inliers}</span><span>NCC ${s.ncc}</span>`}
+        <span class="badge ${isExact(m) ? 'red' : 'org'}">${isExact(m) ? '完全相同' : '同源 ' + fmtPct(m.regions.overlap_frac_b)}</span>
+        ${m.same_file ? '<span class="badge blu">文件内</span>' : '<span class="badge pur">跨文件</span>'}
+        ${isExact(m) ? '' : `<span>内点 ${m.geometry.inliers}</span><span>NCC ${m.similarity.ncc}</span>`}
       </div>
       <div class="meta muted" style="margin-top:4px">
-        ${rec(s.a_id).src_kind} · ${shortName(rec(s.a_id).src_file, 26)}<br>
-        ${rec(s.b_id).src_kind} · ${shortName(rec(s.b_id).src_file, 26)}
+        ${ra.src_kind} · ${shortName(ra.src_file, 26)}<br>
+        ${rb.src_kind} · ${shortName(rb.src_file, 26)}
       </div>
-    </div>`).join('') + '</div>';
+    </div>`;
+    }).join('') + '</div>'
+    : '<div class="muted">未发现通过验证闸的相似图片对。</div>';
+  const nRej = all.length - verified.length;
+  if (nRej) {
+    html += `<div class="muted" style="margin-top:8px">另有 ${nRej} 对候选未通过验证闸`
+      + `（当前 NCC 阈值 ${state.results.config_snapshot.ncc_thr}），完整原始分数见 results.json。</div>`;
+  }
+  const nLow = state.results.stats && state.results.stats.low_info;
+  if (nLow) {
+    html += `<div class="muted" style="margin-top:4px">已跳过 ${nLow} 张低信息图`
+      + `（图表/文本类内容为主——仍参与哈希身份比对，不做局部验证）。</div>`;
+  }
+  box.innerHTML = html;
   box.querySelectorAll('.card').forEach((el) => {
-    el.onclick = () => showSimilarDetail(state.results.similar[+el.dataset.i]);
+    el.onclick = () => showSimilarDetail(verified[+el.dataset.i]);
   });
 }
 
@@ -197,26 +228,44 @@ function renderSimilar() {
 
 function renderIntra() {
   const box = $('#page-intra');
-  const hits = state.results.intra.filter((x) => x.n_clusters > 0);
-  if (!hits.length) {
+  const all = matchesOf('intra');
+  const verified = all.filter((m) => m.verdict.level === 'verified');
+  const byAsset = new Map();
+  for (const m of verified) {
+    const id = m.side_a.asset_id;
+    if (!byAsset.has(id)) byAsset.set(id, []);
+    byAsset.get(id).push(m);
+  }
+  if (!byAsset.size) {
     box.innerHTML = '<div class="muted">所有图片内部未检出重复视野。</div>';
     return;
   }
-  box.innerHTML = '<div class="card-grid">' + hits.map((x, i) => `
+  const entries = [...byAsset.entries()];
+  box.innerHTML = '<div class="card-grid">' + entries.map(([id, ms], i) => {
+    const r = state.assets.get(id);
+    return `
     <div class="card" data-i="${i}">
-      <div class="thumbs"><img src="${api.mediaUrl(rec(x.image_id).path)}"></div>
-      <div class="title">${shortName(rec(x.image_id).name, 24)}</div>
+      <div class="thumbs"><img src="${api.mediaUrl(r.path)}"></div>
+      <div class="title">${shortName(r.name, 24)}</div>
       <div class="meta">
-        <span class="badge red">${x.n_clusters} 处重复</span>
-        <span class="badge org">${rec(x.image_id).src_kind}</span>
-        <span class="muted">${shortName(rec(x.image_id).src_file, 30)}</span>
+        <span class="badge red">${ms.length} 处重复</span>
+        <span class="badge org">${r.src_kind}</span>
+        <span class="muted">${shortName(r.src_file, 30)}</span>
       </div>
-    </div>`).join('') + '</div>';
+    </div>`;
+  }).join('') + '</div>';
+  const nRej = all.length - verified.length;
+  if (nRej) {
+    box.innerHTML += `<div class="muted" style="margin-top:8px">另有 ${nRej} 个簇未通过验证闸`
+      + `（当前 NCC 阈值 ${state.results.config_snapshot.ncc_thr}），完整原始分数见 results.json。</div>`;
+  }
+  const nLow = state.results.stats && state.results.stats.low_info;
+  if (nLow) {
+    box.innerHTML += `<div class="muted" style="margin-top:4px">已跳过 ${nLow} 张低信息图`
+      + `（图表/文本类内容为主，无局部特征可验）。</div>`;
+  }
   box.querySelectorAll('.card').forEach((el) => {
-    el.onclick = () => {
-      const x = hits[+el.dataset.i];
-      showIntraDetail(x, 0);
-    };
+    el.onclick = () => showIntraDetail(entries[+el.dataset.i]);
   });
 }
 
@@ -224,7 +273,7 @@ function renderIntra() {
 
 function renderForensic() {
   const box = $('#page-forensic');
-  const items = state.results.forensic.filter((f) => f.flags.length);
+  const items = (state.results.flags || []).filter((f) => f.flags.length);
   if (!items.length) {
     box.innerHTML = '<div class="muted">取证分析无异常标记。</div>';
     return;
@@ -237,7 +286,7 @@ function renderForensic() {
     <h3 class="sec">${title} <span class="n">${list.length}</span></h3>
     <div class="forensic-list">${list.map(([f, fl], i) => {
       const [name, badge] = classifyFlag(fl);
-      const r = rec(f.image_id);
+      const r = state.assets.get(f.asset_id) || {};
       return `
       <div class="f-item">
         <div class="head">
@@ -271,7 +320,7 @@ function showTab(name) {
   for (const t of document.querySelectorAll('.tab')) {
     t.classList.toggle('active', t.dataset.tab === name);
   }
-  for (const p of ['similar', 'intra', 'forensic', 'db', 'detail']) {
+  for (const p of ['similar', 'intra', 'forensic']) {
     $(`#page-${p}`).hidden = p !== name;
   }
 }
@@ -279,27 +328,38 @@ document.querySelectorAll('.tab').forEach((t) => {
   t.onclick = () => showTab(t.dataset.tab);
 });
 
-function detailHeaderHtml(statsHtml, backFn) {
-  $('#page-detail').innerHTML = `
-    <div class="detail-head">
-      <button class="btn small back-btn">← 返回</button>
-      <div class="stats">${statsHtml}</div>
-    </div>
-    <div class="viewer-tools">
-      <label><input type="checkbox" id="vw-lines" checked> 特征点连线</label>
-      <label><input type="checkbox" id="vw-poly" checked> 重复区域</label>
-      <label><input type="checkbox" id="vw-dots" checked> 特征点</label>
-      <span class="flex1"></span>
-      <span>缩放</span><input type="range" id="vw-zoom" min="20" max="400" value="100">
-      <button class="btn small" id="vw-fit">适应窗口</button>
-      <button class="btn small" id="vw-original">1:1</button>
-      <span class="legend">源区<span class="box" style="background:rgba(80,150,255,.45)"></span>
-      重复区<span class="box" style="background:rgba(255,60,80,.45)"></span></span>
-    </div>
-    <div id="viewer-wrap"><canvas id="viewer"></canvas></div>`;
-  $('#page-detail .back-btn').onclick = backFn;
-  showTab('detail');
+/* 全局详情弹层：两模式共用 canvas 查看器（不再借道单批页切换） */
+function openDetailModal(statsHtml, backFn) {
+  const modal = $('#detail-modal');
+  if (modal._esc) window.removeEventListener('keydown', modal._esc);
+  modal.hidden = false;
+  modal.querySelector('.stats').innerHTML = statsHtml;
+  const close = () => {
+    if (modal._esc) window.removeEventListener('keydown', modal._esc);
+    modal._esc = null;
+    modal.hidden = true;
+    backFn();
+  };
+  modal.querySelector('.back-btn').onclick = close;
+  modal.querySelector('.dm-close').onclick = close;
+  modal._esc = (e) => { if (e.key === 'Escape') close(); };
+  window.addEventListener('keydown', modal._esc);
 }
+function detailHeaderHtml(statsHtml, backFn) {
+  openDetailModal(statsHtml, backFn);
+}
+
+/* 单批顶栏：高级参数折叠（偏离默认时亮黄点） */
+$('#btn-adv').onclick = () => {
+  $('#adv-panel').hidden = !$('#adv-panel').hidden;
+};
+function markAdvDot() {
+  const off = parseFloat($('#opt-ncc').value) !== 0.8
+    || parseInt($('#opt-minin').value, 10) !== 16;
+  $('#adv-dot').hidden = !off;
+}
+$('#opt-ncc').oninput = markAdvDot;
+$('#opt-minin').oninput = markAdvDot;
 
 /** 通用叠加视图：
  *  双图模式（imgB 提供时）：A 左 B 右，连线跨中缝（图片间相似）
@@ -401,7 +461,8 @@ function buildViewer({ imgA, imgB = null, clusters, gap = 24 }) {
 
   let dragging = false, lastX = 0, lastY = 0;
   canvas.onmousedown = (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; canvas.style.cursor = "grabbing"; };
-  window.addEventListener("mouseup", () => { dragging = false; canvas.style.cursor = "grab"; });
+  const onMouseUp = () => { dragging = false; canvas.style.cursor = "grab"; };
+  window.addEventListener("mouseup", onMouseUp);
   canvas.onmousemove = (e) => {
     if (!dragging) return;
     panX += e.clientX - lastX; panY += e.clientY - lastY;
@@ -436,11 +497,21 @@ function buildViewer({ imgA, imgB = null, clusters, gap = 24 }) {
       requestAnimationFrame(draw);
     };
   });
-  window.addEventListener("resize", () => requestAnimationFrame(draw));
+  // 弹层查看器可反复打开：先摘除上一实例的窗口监听/ResizeObserver（防累积）
+  if (buildViewer._cleanup) buildViewer._cleanup();
+  const onWinResize = () => requestAnimationFrame(draw);
+  window.addEventListener("resize", onWinResize);
+  let ro = null;
   // 容器尺寸变化（分栏拖动/窗口缩放/页签切换）都触发重绘
   if (window.ResizeObserver) {
-    new ResizeObserver(() => requestAnimationFrame(draw)).observe($("#viewer-wrap"));
+    ro = new ResizeObserver(() => requestAnimationFrame(draw));
+    ro.observe($("#viewer-wrap"));
   }
+  buildViewer._cleanup = () => {
+    window.removeEventListener("resize", onWinResize);
+    window.removeEventListener("mouseup", onMouseUp);
+    if (ro) ro.disconnect();
+  };
   fit();
 }
 
@@ -452,63 +523,82 @@ function loadImg(src) {
   });
 }
 
-async function showSimilarDetail(s) {
+async function showSimilarDetail(m) {
+  const ra = sideAsset(m.side_a), rb = sideAsset(m.side_b);
+  const ex = isExact(m);
   detailHeaderHtml(`
-    <span class="badge ${s.exact ? "red" : "org"}">${s.exact ? "逐字节相同" : "SIFT 同源"}</span>
-    <span class="badge ${s.same_file ? "blu" : "pur"}">${s.same_file ? "文件内" : "跨文件"}</span>
-    <span>A：${shortName(rec(s.a_id).name, 26)}（${rec(s.a_id).src_kind}）</span>
-    <span>B：${shortName(rec(s.b_id).name, 26)}（${rec(s.b_id).src_kind}）</span>
-    ${s.exact ? "" : `<span>内点 ${s.inliers}</span><span>NCC ${s.ncc}</span>
-    <span>重叠 ${fmtPct(s.overlap_a)} / ${fmtPct(s.overlap_b)}</span>
-    <span>${s.model}/${s.variant}</span>`}`,
+    <span class="badge ${ex ? "red" : "org"}">${ex ? "逐字节相同" : "SIFT 同源"}</span>
+    <span class="badge ${m.same_file ? "blu" : "pur"}">${m.same_file ? "文件内" : "跨文件"}</span>
+    <span>A：${shortName(ra.name, 26)}（${ra.src_kind}）</span>
+    <span>B：${shortName(rb.name, 26)}（${rb.src_kind}）</span>
+    ${ex ? "" : `<span>内点 ${m.geometry.inliers}</span><span>NCC ${m.similarity.ncc}</span>
+    <span>重叠 ${fmtPct(m.regions.overlap_frac_a)} / ${fmtPct(m.regions.overlap_frac_b)}</span>
+    <span>${m.geometry.model}/${m.geometry.variant}</span>
+    <span class="muted" title="${m.verdict.reason}">${m.verdict.reason}</span>`}`,
     () => showTab("similar"));
-  if (s.exact) {
-    const [imgA, imgB] = await Promise.all([
-      loadImg(rec(s.a_id).path), loadImg(rec(s.b_id).path)]);
-    buildViewer({ imgA, imgB, clusters: [{ polyA: s.poly_a, polyB: s.poly_b, matches: [] }] });
-    return;
-  }
-  const [imgA, imgB] = await Promise.all([
-    loadImg(rec(s.a_id).path), loadImg(rec(s.b_id).path)]);
+  const [imgA, imgB] = await Promise.all([loadImg(ra.path), loadImg(rb.path)]);
   buildViewer({ imgA, imgB,
-    clusters: [{ polyA: s.poly_a, polyB: s.poly_b, matches: s.matches_sample }] });
+    clusters: [{ polyA: m.regions.poly_a, polyB: m.regions.poly_b,
+                 matches: m.evidence.matches_sample }] });
 }
 
 /** 图内复用总览：一张图上所有复用簇同屏——每簇一对同色半透明选区
  *  + 该簇特征点的同色半透明连线；chip 逐簇开关 */
-async function showIntraDetail(x) {
-  const verified = x.pairs.filter((p) => p.verified);
-  if (!verified.length) return showTab("intra");
-  const r = rec(x.image_id);
+async function showIntraDetail(entry) {
+  const [id, ms] = entry;
+  const r = state.assets.get(id);
+  if (!r || !ms.length) return showTab("intra");
   detailHeaderHtml(`
-    <span class="badge red">图内复用总览 · ${verified.length} 簇</span>
+    <span class="badge red">图内复用总览 · ${ms.length} 簇</span>
     <span>${shortName(r.name, 30)}（${r.src_kind} · ${shortName(r.src_file, 28)}）</span>
     <span class="muted">同色选区=同一复用对，连线=其特征点对应</span>`,
     () => showTab("intra"));
   // 簇 chips（开关 + 统计）
   const chipBox = document.createElement("div");
   chipBox.className = "viewer-tools";
-  chipBox.innerHTML = verified.map((p, i) => `
+  chipBox.innerHTML = ms.map((p, i) => `
     <button class="btn small cluster-chip" data-ci="${i}"
       style="border-color:hsl(${(i * 47 + 13) % 360} 88% 60%);">
-      ● 簇${p.cluster} 内点${p.inliers} NCC${p.structure_ncc}</button>`).join("");
-  const tools = $("#page-detail .viewer-tools");
+      ● 簇${p.cluster} 内点${p.geometry.inliers} NCC${p.similarity.ncc}</button>`).join("");
+  const tools = $("#detail-modal .viewer-tools");
   tools.parentNode.insertBefore(chipBox, tools.nextSibling);
 
   const img = await loadImg(r.path);
   buildViewer({
     imgA: img, imgB: null,
-    clusters: verified.map((p) => ({
-      polyA: p.dup_polygon_mapped_back, polyB: p.dup_polygon_in_image,
-      matches: p.matches_sample,
+    clusters: ms.map((p) => ({
+      polyA: p.regions.poly_a, polyB: p.regions.poly_b,
+      matches: p.evidence.matches_sample,
     })),
   });
 }
 
-/* ---------------------------------------------------------------- 特征库查重 */
+/* ---------------------------------------------------------------- 模式导航（阶段 5） */
 
-const dbState = { dir: localStorage.getItem("cc_db") || "" };
-if (dbState.dir) $("#db-dir-label").textContent = dbState.dir;
+function switchMode(m) {
+  for (const b of document.querySelectorAll('#mode-nav .mode')) {
+    b.classList.toggle('active', b.dataset.mode === m);
+  }
+  for (const p of ['batch', 'library', 'settings']) {
+    $(`#page-${p}`).hidden = p !== m;
+  }
+}
+document.querySelectorAll('#mode-nav .mode').forEach((b) => {
+  b.onclick = () => switchMode(b.dataset.mode);
+});
+
+/* ---------------------------------------------------------------- 特征库（来源单元） */
+
+const dbState = {
+  dir: localStorage.getItem("cc_db") || "",
+  sources: [],
+  selected: null,
+  query: null,
+};
+if (dbState.dir) {
+  $("#db-dir-label").textContent = dbState.dir;
+  refreshSources();
+}
 
 $("#btn-db-dir").onclick = async () => {
   const d = await api.selectSource("dir");
@@ -516,84 +606,241 @@ $("#btn-db-dir").onclick = async () => {
     dbState.dir = d;
     localStorage.setItem("cc_db", d);
     $("#db-dir-label").textContent = d;
+    dbState.selected = null;
+    refreshSources();
   }
 };
-$("#btn-db-index").onclick = async () => {
-  const files = await api.selectSource("file");
-  if (files && files.length) runDbOp("index", files[0]);
-};
-$("#btn-db-index-dir").onclick = async () => {
-  const d = await api.selectSource("dir");
-  if (d) runDbOp("index", d);
-};
-$("#btn-db-query").onclick = async () => {
-  const files = await api.selectSource("file");
-  if (files && files.length) runDbOp("query", files[0]);
-};
 
-async function runDbOp(op, input) {
-  if (!dbState.dir) { alert("请先选择特征库目录"); return; }
-  if (state.running) return;
+async function libOp(op, extra = {}) {
+  if (!dbState.dir) { alert("请先选择特征库目录"); return null; }
+  if (state.running) return null;
   state.running = true;
   $("#btn-run").disabled = true;
   $("#btn-stop").hidden = false;
   $("#progress-row").hidden = false;
-  setProgress(0, op === "index" ? "入库中…" : "检索中…");
-  const res = await api.runDbOp({ op, input, dbDir: dbState.dir, topK: 8 });
+  setProgress(0, "执行库操作…");
+  const res = await api.runDbOp({ op, dbDir: dbState.dir, ...extra });
   state.running = false;
   $("#btn-run").disabled = false;
   $("#btn-stop").hidden = true;
-  if (!res.ok) { setProgress(-1, "失败：" + (res.error || "未知")); return; }
-  const data = await api.readResults(res.resultsPath);
-  state.outdir = res.outdir;
-  $("#btn-outdir").hidden = false;
-  $("#btn-outdir").onclick = () => api.openPath(res.outdir);
-  $("#tabs").hidden = false;
-  if (op === "index") {
-    $("#db-stats").textContent =
-      `库内 ${data.images} 图 / ${data.features} 特征 / ${data.shards} 分片（本次新增 ${data.added}）`;
-    setProgress(1, `入库完成：新增 ${data.added} 张图`);
-    showTab("db");
-    $("#db-results").innerHTML = '<div class="ok-text">入库完成 ✓</div>';
+  if (!res.ok) { setProgress(-1, "失败：" + (res.error || "未知")); return null; }
+  setProgress(1, "完成");
+  return api.readResults(res.resultsPath);
+}
+
+/* ---------------- 来源列表（干净卡片：点选 = 详情，操作在详情工具条） */
+
+async function refreshSources(selectId) {
+  if (!dbState.dir) return;
+  const data = await libOp("sources");
+  if (!data) return;
+  dbState.sources = data.sources || [];
+  const st = data.stats || {};
+  $("#db-stats").textContent =
+    `${st.sources} 来源 · ${st.images} 图 · ${st.features} 特征`;
+  $("#lib-source-count").textContent = `(${dbState.sources.length})`;
+  renderSourceList(selectId);
+}
+
+function renderSourceList(selectId) {
+  const box = $("#source-list");
+  if (!dbState.sources.length) {
+    box.innerHTML = '<div class="muted" style="font-size:12.5px;padding:8px 4px">'
+      + '尚无来源。一次导入（文件/目录）= 一个来源单元。</div>';
     return;
   }
-  renderDbResults(data);
-  setProgress(1, `检索完成（ANN ${data.ann_ms}ms，总计 ${data.took_ms}ms）`);
+  box.innerHTML = dbState.sources.map((s) => `
+    <div class="source-card${s.source_id === dbState.selected ? " selected" : ""}"
+         data-id="${s.source_id}">
+      <div class="sc-name" title="${s.name}">${s.name}</div>
+      <div class="sc-id">${s.source_id}</div>
+      <div class="sc-meta">${s.files} 文件 · ${s.images} 图
+        ${s.low_info ? `（${s.low_info} 低信息）` : ""}<br>
+        ${s.features} 特征 · ${s.disk_mb}MB · ${s.created_at.slice(5, 16)}</div>
+    </div>`).join("");
+  box.querySelectorAll(".source-card").forEach((card) => {
+    card.onclick = () => selectSource(card.dataset.id);
+  });
+  if (selectId) selectSource(selectId);
 }
+
+async function selectSource(sourceId) {
+  dbState.selected = sourceId;
+  renderSourceList();
+  libShowTab("source");
+  const data = await libOp("detail", { sourceId });
+  if (!data) return;
+  renderSourceDetail(data.detail);
+}
+
+function renderSourceDetail(d) {
+  const box = $("#source-detail");
+  box.innerHTML = `
+    <div class="sd-head">
+      <b style="font-size:15px">${d.name}</b>
+      <span class="muted" style="font-size:12px">${d.source_id} ·
+        ${d.images.length} 图 · ${d.imports.length} 次导入</span>
+      <span class="flex1"></span>
+      <button class="btn small" id="sd-append">＋ 追加导入</button>
+      <button class="btn small danger" id="sd-remove">删除来源</button>
+    </div>
+    <div class="img-grid">` + d.images.map((im) => {
+      const loc = im.locator || {};
+      const pos = [loc.page ? `p${loc.page}` : null,
+                   loc.media_name ? shortName(loc.media_name, 24) : null,
+                   loc.byte_span ? `@${loc.byte_span[0]}` : null]
+        .filter(Boolean).join(" · ") || "—";
+      return `
+      <div class="img-cell" data-open="${im.path}" title="${loc.file_path || im.name}">
+        <img src="${api.mediaUrl(im.path)}" loading="lazy">
+        <div class="ic-name">${shortName(im.name, 22)}</div>
+        <div class="ic-meta">${im.width}×${im.height} · ${im.n_desc}特征
+          ${im.low_info ? '<span class="badge gray">低信息</span>' : ""}</div>
+        <div class="ic-meta">${im.src_kind} · ${pos}</div>
+      </div>`;
+    }).join("") + "</div>";
+  box.querySelector("#sd-append").onclick = appendImport;
+  box.querySelector("#sd-remove").onclick = removeCurrentSource;
+  box.querySelectorAll("[data-open]").forEach((el) => {
+    el.onclick = () => api.openPath(el.dataset.open);
+  });
+}
+
+async function removeCurrentSource() {
+  const s = dbState.sources.find((x) => x.source_id === dbState.selected);
+  if (!s) return;
+  if (!confirm(`删除来源「${s.name}」？\n仅删除该来源的索引与元数据，其他来源不受影响。`)) return;
+  const data = await libOp("remove", { sourceId: s.source_id });
+  if (!data) return;
+  setProgress(1, `已删除：${data.stats.removed}`);
+  dbState.selected = null;
+  $("#source-detail").innerHTML = '<div class="muted" style="padding:24px;'
+    + 'text-align:center">左侧选择一个来源单元查看图片清单与追溯链。</div>';
+  refreshSources();
+}
+
+/* ---------------- 导入 */
+
+async function importNewSource(pick) {
+  const input = await pick();
+  if (!input) return;
+  const name = input.split(/[\\/]/).pop();
+  const data = await libOp("import", { input, sourceName: name });
+  if (!data) return;
+  setProgress(1, `入库完成：来源「${name}」新增 ${data.stats.added} 张图`);
+  refreshSources(data.stats.source_id);   // 选中新来源并展开详情
+}
+$("#btn-lib-import").onclick = () => importNewSource(
+  async () => (await api.selectSource("file"))[0] || null);
+$("#btn-lib-import-dir").onclick = () => importNewSource(
+  async () => api.selectSource("dir"));
+
+async function appendImport() {
+  const files = await api.selectSource("file");
+  if (!files || !files.length) return;
+  const data = await libOp("import", { input: files[0], sourceId: dbState.selected });
+  if (!data) return;
+  setProgress(1, `追加完成：新增 ${data.stats.added} 张图（重复自动跳过）`);
+  refreshSources(dbState.selected);
+}
+
+$("#btn-lib-verify").onclick = async () => {
+  const data = await libOp("verify");
+  if (!data) return;
+  const st = data.stats || {};
+  setProgress(1, st.ok ? "校验通过：清单与哈希表一致 ✓"
+    : `校验发现 ${st.problems.length} 个问题`);
+  if (!st.ok) alert("校验问题：\n" + st.problems.slice(0, 8).join("\n"));
+};
+
+/* ---------------- 子页签 + 检索（查询图预览 → 检索） */
+
+function libShowTab(t) {
+  for (const b of document.querySelectorAll('.lib-tab')) {
+    b.classList.toggle('active', b.dataset.ltab === t);
+  }
+  $("#lib-page-search").hidden = t !== "search";
+  $("#lib-page-source").hidden = t !== "source";
+}
+document.querySelectorAll(".lib-tab").forEach((b) => {
+  b.onclick = () => libShowTab(b.dataset.ltab);
+});
+
+$("#btn-db-query").onclick = async () => {
+  const files = await api.selectSource("file");
+  if (!files || !files.length) return;
+  dbState.query = files[0];
+  const im = new Image();
+  im.onload = () => {
+    $("#q-thumb").src = api.mediaUrl(dbState.query);
+    $("#q-name").textContent = shortName(dbState.query, 40);
+    $("#q-name").title = dbState.query;
+    $("#q-dim").textContent = `${im.naturalWidth}×${im.naturalHeight}`;
+  };
+  im.src = api.mediaUrl(dbState.query);
+  $("#q-preview").hidden = false;
+  $("#btn-query-run").disabled = false;
+  libShowTab("search");
+};
+
+$("#btn-query-run").onclick = async () => {
+  if (!dbState.query) return;
+  const data = await libOp("query", {
+    input: dbState.query,
+    topK: parseInt($("#lib-topk").value, 10) || 8,
+    nccThr: parseFloat($("#lib-ncc").value) || 0.8,
+    minInliers: parseInt($("#lib-minin").value, 10) || 16,
+  });
+  if (!data) return;
+  renderDbResults(data);
+  setProgress(1, `检索完成（ANN ${data.stats.ann_ms}ms，总计 ${data.stats.took_ms}ms，`
+    + `${data.stats.sources_searched} 来源）`);
+};
 
 function renderDbResults(r) {
   const box = $("#db-results");
-  const n = (r.verified || []).length + (r.exact || []).length;
-  $("#badge-db").innerHTML = n ? `<span class="n">${n}</span>` : "";
+  const exactM = (r.matches || []).filter(isExact);
+  const verified = (r.matches || []).filter((m) => !isExact(m) && m.verdict.level === "verified");
+  const qa = r.assets && r.assets[0] ? r.assets[0] : {};
   let html = "";
-  if (r.exact && r.exact.length) {
+  if (exactM.length) {
     html += `<h3 class="sec">🟰 精确重复（逐字节相同）</h3>
-      <div class="forensic-list">` + r.exact.map((e) => `
+      <div class="forensic-list">` + exactM.map((m) => {
+        const e = sideAsset(m.side_b);
+        return `
         <div class="f-item"><div class="head">
           <span class="badge red">SHA-256 相同</span>
+          ${e.source_name ? `<span class="badge grn">来源: ${shortName(e.source_name, 14)}</span>` : ""}
+          ${m.self_hit ? '<span class="badge pur">查询图自身已入库</span>' : ""}
           <div>${shortName(e.name, 40)}<div class="muted" style="font-size:12px">${e.src_kind} · ${shortName(e.src_file, 40)}</div></div>
           <button class="btn small" data-open="${e.path}">查看库内文件</button>
-        </div></div>`).join("") + "</div>";
+        </div></div>`;
+      }).join("") + "</div>";
   }
-  if (r.verified && r.verified.length) {
+  if (verified.length) {
     html += `<h3 class="sec">✅ 终验通过的同源命中</h3><div class="card-grid">` +
-      r.verified.map((v, i) => `
+      verified.map((m, i) => {
+        const v = sideAsset(m.side_b);
+        return `
       <div class="card" data-i="${i}">
         <div class="thumbs">
-          <img src="${api.mediaUrl(r.query)}">
+          <img src="${api.mediaUrl(qa.path)}">
           <img src="${api.mediaUrl(v.path)}">
         </div>
         <div class="title">查询图 ⟷ ${shortName(v.name, 20)}</div>
         <div class="meta">
           <span class="badge org">同源</span>
+          ${v.source_name ? `<span class="badge grn">来源: ${shortName(v.source_name, 14)}</span>` : ""}
+          ${m.self_hit ? '<span class="badge pur">查询图自身已入库</span>' : ""}
           <span class="badge ${v.src_kind === "image" ? "blu" : "pur"}">${v.src_kind}</span>
-          <span>内点 ${v.inliers}</span><span>NCC ${v.ncc}</span>
-          <span>重叠 ${fmtPct(v.overlap_a)} / ${fmtPct(v.overlap_b)}</span>
-          <span class="muted">票 ${v.votes}</span>
+          <span>内点 ${m.geometry.inliers}</span><span>NCC ${m.similarity.ncc}</span>
+          <span>重叠 ${fmtPct(m.regions.overlap_frac_a)} / ${fmtPct(m.regions.overlap_frac_b)}</span>
+          <span class="muted">票 ${m.similarity.votes}</span>
         </div>
         <div class="meta muted" style="margin-top:4px">${shortName(v.src_file, 36)}</div>
-      </div>`).join("") + "</div>";
-  } else if (!r.exact || !r.exact.length) {
+      </div>`;
+      }).join("") + "</div>";
+  } else if (!exactM.length) {
     html += '<div class="muted">库中未发现同源或重复内容。</div>';
   }
   box.innerHTML = html;
@@ -603,24 +850,104 @@ function renderDbResults(r) {
   box.querySelectorAll(".card").forEach((el) => {
     el.onclick = () => showDbDetail(r, +el.dataset.i);
   });
-  showTab("db");
 }
 
 async function showDbDetail(r, i) {
-  const v = r.verified[i];
+  const verified = (r.matches || []).filter((m) => !isExact(m) && m.verdict.level === "verified");
+  const m = verified[i];
+  const v = sideAsset(m.side_b);
+  const qa = r.assets && r.assets[0] ? r.assets[0] : {};
+  const loc = v.locator || {};
   detailHeaderHtml(`
     <span class="badge org">特征库命中 · 终验通过</span>
-    <span>查询图（${r.width}×${r.height}）</span>
-    <span>库内：${shortName(v.name, 26)}（${v.src_kind}）</span>
-    <span>内点 ${v.inliers}</span><span>NCC ${v.ncc}</span>
-    <span>重叠 ${fmtPct(v.overlap_a)} / ${fmtPct(v.overlap_b)}</span>
-    <span>ANN 票数 ${v.votes}</span>`,
-    () => showTab("db"));
+    ${v.source_name ? `<span class="badge grn">来源: ${shortName(v.source_name, 16)}</span>` : ""}
+    <span>查询图（${qa.width}×${qa.height}）</span>
+    <span>库内：${shortName(v.name, 26)}（${v.src_kind}${loc.page ? ` 第${loc.page}页` : ""}${loc.media_name ? ` · ${shortName(loc.media_name, 20)}` : ""}）</span>
+    <span>内点 ${m.geometry.inliers}</span><span>NCC ${m.similarity.ncc}</span>
+    <span>重叠 ${fmtPct(m.regions.overlap_frac_a)} / ${fmtPct(m.regions.overlap_frac_b)}</span>
+    <span>ANN 票数 ${m.similarity.votes}</span>`,
+    () => {});       // 弹层关闭即回到原界面，无需模式切换
   const [imgA, imgB] = await Promise.all([
-    loadImg(r.query), loadImg(v.path)]);
+    loadImg(qa.path), loadImg(v.path)]);
   buildViewer({ imgA, imgB,
-    clusters: [{ polyA: v.poly_a, polyB: v.poly_b, matches: v.matches_sample }] });
+    clusters: [{ polyA: m.regions.poly_a, polyB: m.regions.poly_b,
+                 matches: m.evidence.matches_sample }] });
 }
+
+/* ---------------------------------------------------------------- 设置 */
+
+const cfgState = { path: localStorage.getItem("cc_config") || "" };
+
+function applyDefaults() {
+  let d = {};
+  try { d = JSON.parse(localStorage.getItem("cc_defaults") || "{}"); } catch { /* 忽略坏数据 */ }
+  $("#def-ncc").value = d.ncc ?? 0.8;
+  $("#def-minin").value = d.minInliers ?? 16;
+  $("#def-topk").value = d.topK ?? 8;
+  $("#opt-ncc").value = d.ncc ?? 0.8;
+  $("#opt-minin").value = d.minInliers ?? 16;
+  $("#lib-ncc").value = d.ncc ?? 0.8;
+  $("#lib-minin").value = d.minInliers ?? 16;
+  $("#lib-topk").value = d.topK ?? 8;
+  markAdvDot();
+}
+
+$("#btn-def-save").onclick = () => {
+  localStorage.setItem("cc_defaults", JSON.stringify({
+    ncc: parseFloat($("#def-ncc").value) || 0.8,
+    minInliers: parseInt($("#def-minin").value, 10) || 16,
+    topK: parseInt($("#def-topk").value, 10) || 8,
+  }));
+  applyDefaults();
+  $("#def-status").textContent = "已保存 ✓（已应用到各界面输入框）";
+  setTimeout(() => { $("#def-status").textContent = ""; }, 2500);
+};
+
+async function loadConfigToEditor() {
+  if (!cfgState.path) { $("#config-editor").value = ""; return; }
+  $("#config-path-label").textContent = cfgState.path;
+  const r = await api.readTextFile(cfgState.path);
+  $("#config-editor").value = r.ok ? r.text : "";
+  $("#config-status").textContent = r.ok ? "" : "读取失败：" + r.error;
+}
+
+$("#btn-config-pick").onclick = async () => {
+  const p = await api.saveConfigPath(cfgState.path);
+  if (!p) return;
+  cfgState.path = p;
+  localStorage.setItem("cc_config", p);
+  await loadConfigToEditor();
+};
+
+$("#btn-config-template").onclick = async () => {
+  if (!cfgState.path) {
+    const p = await api.saveConfigPath(cfgState.path);
+    if (!p) return;
+    cfgState.path = p;
+    localStorage.setItem("cc_config", p);
+  }
+  if (state.running) return;
+  state.running = true;
+  $("#btn-stop").hidden = false;
+  $("#progress-row").hidden = false;
+  setProgress(0, "生成配置模板…");
+  const res = await api.runDbOp({ op: "write-config", dbDir: ".", path: cfgState.path });
+  state.running = false;
+  $("#btn-stop").hidden = true;
+  if (!res.ok) { setProgress(-1, "模板生成失败：" + (res.error || "")); return; }
+  setProgress(1, "模板已生成");
+  await loadConfigToEditor();
+};
+
+$("#btn-config-save").onclick = async () => {
+  if (!cfgState.path) { alert("请先选择或新建配置文件"); return; }
+  const r = await api.writeTextFile(cfgState.path, $("#config-editor").value);
+  $("#config-status").textContent = r.ok ? "已保存 ✓（界面阈值仍是运行时覆盖）"
+    : "保存失败：" + r.error;
+};
+
+applyDefaults();
+loadConfigToEditor();
 
 /* ---------------------------------------------------------------- 侧栏拖拽调宽 */
 

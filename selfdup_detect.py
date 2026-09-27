@@ -210,13 +210,28 @@ def _geometry_verify(p1: np.ndarray, p2: np.ndarray, shapeA, shapeB,
 
 
 def _sift_variant(imgA: np.ndarray, imgB: np.ndarray, min_inliers: int,
-                  reproj: float, variant: str) -> dict | None:
+                  reproj: float, variant: str,
+                  maskA: np.ndarray | None = None,
+                  maskB: np.ndarray | None = None) -> dict | None:
     """单个坐标系变体的召回+验证。Lowe ratio 阶梯达标即停（灵敏度优先）。
     镜像变体在翻转坐标系内做 RANSAC（该坐标系下几何保向，USAC 不会拒绝；
-    反射矩阵在验证通过后再折叠进最终变换），最后把 p2 映射回原图坐标。"""
+    反射矩阵在验证通过后再折叠进最终变换），最后把 p2 映射回原图坐标。
+    maskA/maskB（uint8，255=保留）：自然图像掩膜在图间路径的关键点级过滤
+    （2026-09-27 阶段 3；None 时行为与历史逐位一致）。金字塔边界渗漏由
+    检测后过滤兜底。"""
     sift = cv2.SIFT_create(nfeatures=0, contrastThreshold=0.012, edgeThreshold=12)
-    kpA, deA = sift.detectAndCompute(imgA, None)
-    kpB, deB = sift.detectAndCompute(imgB, None)
+    kpA, deA = sift.detectAndCompute(imgA, maskA)
+    kpB, deB = sift.detectAndCompute(imgB, maskB)
+    if maskA is not None and kpA:
+        selA = [i for i, k in enumerate(kpA)
+                if maskA[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
+        kpA = [kpA[i] for i in selA]
+        deA = deA[selA] if deA is not None else None
+    if maskB is not None and kpB:
+        selB = [i for i, k in enumerate(kpB)
+                if maskB[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
+        kpB = [kpB[i] for i in selB]
+        deB = deB[selB] if deB is not None else None
     if deA is None or deB is None or len(kpA) < 8 or len(kpB) < 8:
         return None
     flann = cv2.FlannBasedMatcher(dict(algorithm=1, trees=5), dict(checks=64))
@@ -261,16 +276,22 @@ def _sift_variant(imgA: np.ndarray, imgB: np.ndarray, min_inliers: int,
 
 
 def sift_match(imgA: np.ndarray, imgB: np.ndarray, min_inliers: int,
-               reproj: float = 3.0) -> dict | None:
+               reproj: float = 3.0, maskA: np.ndarray | None = None,
+               maskB: np.ndarray | None = None) -> dict | None:
     """SIFT + Lowe ratio 阶梯召回 + 双模型几何验证。
     正向匹配不达标时依次尝试 B 的水平/垂直镜像（SIFT 无镜像不变性，
-    镜像复制只能先在翻转坐标系下匹配，再映射回原图验证）。"""
-    best = _sift_variant(imgA, imgB, min_inliers, reproj, "direct")
+    镜像复制只能先在翻转坐标系下匹配，再映射回原图验证）。
+    maskA/maskB：自然图像掩膜（uint8 255=保留）；镜像变体的翻转坐标系
+    内掩膜同步翻转，过滤语义在翻转系内一致。"""
+    best = _sift_variant(imgA, imgB, min_inliers, reproj, "direct",
+                         maskA, maskB)
     if best and best["inliers"] >= min_inliers:
         return best
-    for variant, flipped in (("mirror_h", cv2.flip(imgB, 1)),
-                             ("mirror_v", cv2.flip(imgB, 0))):
-        cand = _sift_variant(imgA, flipped, min_inliers, reproj, variant)
+    for variant, flipcode in (("mirror_h", 1), ("mirror_v", 0)):
+        flipped = cv2.flip(imgB, flipcode)
+        fmask = cv2.flip(maskB, flipcode) if maskB is not None else None
+        cand = _sift_variant(imgA, flipped, min_inliers, reproj, variant,
+                             maskA, fmask)
         if cand and (best is None or cand["inliers"] > best["inliers"]):
             best = cand
         if best and best["inliers"] >= min_inliers:
@@ -934,9 +955,13 @@ def _dispatch_jobs(payloads):
 
 def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
                  verify: bool = True, make_views: bool = True,
-                 device: str = 'auto', ncc_thr: float = 0.8) -> dict:
+                 device: str = 'auto', ncc_thr: float = 0.8,
+                 mask: np.ndarray | None = None) -> dict:
     """整图免分割检测：SIFT 自匹配 + 迭代 RANSAC 多簇抽取 + 结构像素 NCC。
     底色/透明/文字区块在特征提取与像素验证两层都被排除。
+    mask：外部注入的扩展自然图像掩膜（bool，True=保留；阶段 3——引擎
+    侧 cc_features.natural_mask 计算后传入，图表类/平坦区类别在此同样
+    生效）；None 时内部计算基础掩膜（行为与历史一致）。
     device：'auto'（torch+CUDA 可用则 GPU 精确 KNN，否则 CPU numpy 精确 KNN）
     /'cpu'/'cuda'。"""
     bgr, alpha = _imread_with_alpha(image_path)
@@ -952,7 +977,7 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
     print(f"[设备] KNN 匹配: {'CUDA(torch cdist+topk, 精确 KNN)' if use_cuda else 'CPU(FLANN KD-tree)'}")
     H, W = bgr.shape[:2]
     outdir.mkdir(parents=True, exist_ok=True)
-    keep = exclusion_mask(bgr, alpha)
+    keep = exclusion_mask(bgr, alpha) if mask is None else mask.astype(bool)
     diag = float(np.hypot(W, H))
     min_dist = max(12.0, 0.010 * diag)
     print(f"[排除区] 底色/透明/文字区块已排除，可匹配像素占比 "

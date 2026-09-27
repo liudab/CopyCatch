@@ -10,4 +10,7 @@ contextBridge.exposeInMainWorld('api', {
   openPath: (p) => ipcRenderer.invoke('open-path', p),
   onProgress: (cb) => ipcRenderer.on('progress', (_e, msg) => cb(msg)),
   mediaUrl: (p) => 'media:///' + String(p).replace(/\\/g, '/'),
+  readTextFile: (p) => ipcRenderer.invoke('read-text-file', p),
+  writeTextFile: (p, t) => ipcRenderer.invoke('write-text-file', p, t),
+  saveConfigPath: (p) => ipcRenderer.invoke('save-config-path', p),
 });

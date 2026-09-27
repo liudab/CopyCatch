@@ -129,13 +129,47 @@ ipcMain.handle('run-detection', async (_e, opts) =>
     '--ncc-thr', String(opts.nccThr || 0.8),
     '--min-inliers', String(opts.minInliers || 16)]));
 
-// 特征库操作：入库 / 以图查重
+// 特征库操作（来源单元库 v2）：导入/列表/详情/删除/校验/检索/配置模板。
+// 检索终验闸阈值与单批模式同源透传（界面运行时覆盖 > 配置文件 > 默认）。
 ipcMain.handle('run-db-op', async (_e, opts) => {
-  if (opts.op === 'index') {
-    return runEngine(['--db', opts.dbDir, '--index', opts.input]);
+  const base = ['--db', opts.dbDir];
+  switch (opts.op) {
+    case 'import': {
+      const args = [...base, '--db-import', opts.input];
+      if (opts.sourceName) args.push('--source-name', opts.sourceName);
+      if (opts.sourceId) args.push('--source-id', opts.sourceId);
+      return runEngine(args);
+    }
+    case 'sources': return runEngine([...base, '--db-sources']);
+    case 'detail': return runEngine([...base, '--db-source-detail', opts.sourceId]);
+    case 'remove': return runEngine([...base, '--db-remove', opts.sourceId]);
+    case 'verify': return runEngine([...base, '--db-verify']);
+    case 'query':
+      return runEngine([...base, '--db-query', opts.input,
+        '--top-k', String(opts.topK || 8),
+        '--ncc-thr', String(opts.nccThr || 0.8),
+        '--min-inliers', String(opts.minInliers || 16)]);
+    case 'write-config': return runEngine(['--write-config', opts.path]);
+    default: return Promise.resolve({ ok: false, error: '未知库操作 ' + opts.op });
   }
-  return runEngine(['--db', opts.dbDir, '--db-query', opts.input,
-    '--top-k', String(opts.topK || 8)]);
+});
+
+// 设置页：配置文件读写（TOML 文本）
+ipcMain.handle('read-text-file', async (_e, p) => {
+  try { return { ok: true, text: fs.readFileSync(p, 'utf-8') }; }
+  catch (err) { return { ok: false, error: err.message }; }
+});
+ipcMain.handle('write-text-file', async (_e, p, text) => {
+  try { fs.writeFileSync(p, text, 'utf-8'); return { ok: true }; }
+  catch (err) { return { ok: false, error: err.message }; }
+});
+ipcMain.handle('save-config-path', async (_e, p) => {
+  const r = await dialog.showSaveDialog(win, {
+    title: '选择或新建配置文件',
+    defaultPath: p || 'copycatch.toml',
+    filters: [{ name: 'TOML 配置', extensions: ['toml'] }],
+  });
+  return r.canceled ? null : r.filePath;
 });
 
 ipcMain.handle('read-results', async (_e, p) =>

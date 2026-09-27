@@ -6,94 +6,216 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header id="topbar">
+<nav id="mode-nav">
   <div class="brand">CopyCatch <span>学术图源核查</span></div>
-  <div class="source-box">
-    <button id="btn-file" class="btn">选择文件</button>
-    <button id="btn-dir" class="btn">选择目录</button>
-    <div id="source-label" class="source-label">未选择来源</div>
-  </div>
-  <div class="opts">
-    <label class="chk"><input type="checkbox" id="opt-intra" checked>图片内重复</label>
-    <label class="chk"><input type="checkbox" id="opt-simil" checked>图片间相似</label>
-    <label class="chk"><input type="checkbox" id="opt-forensic" checked>取证标记</label>
-    <select id="opt-device" title="KNN 匹配设备">
-      <option value="auto">GPU 自动</option>
-      <option value="cpu">仅 CPU</option>
-    </select>
-    <label class="chk" title="检出筛选门槛：NCC 低于此值的候选簇不判 verified。调低=更宽松（更多检出），调高=更严格">NCC阈值
-      <input type="number" id="opt-ncc" min="0.5" max="0.95" step="0.05" value="0.8" style="width:58px">
-    </label>
-    <label class="chk" title="几何簇最小内点数：越小越灵敏（噪声风险增加）">最小内点
-      <input type="number" id="opt-minin" min="8" max="64" step="4" value="16" style="width:52px">
-    </label>
-    <button id="btn-run" class="btn primary">开始检测</button>
-    <button id="btn-stop" class="btn danger" hidden>停止</button>
-  </div>
-</header>
+  <button data-mode="batch" class="mode active">单批分析</button>
+  <button data-mode="library" class="mode">特征库</button>
+  <button data-mode="settings" class="mode">设置</button>
+  <span class="flex1"></span>
+  <button id="btn-stop" class="btn danger small" hidden>停止任务</button>
+</nav>
 
 <div id="progress-row" hidden>
   <div id="progress-bar"><div id="progress-fill"></div></div>
   <div id="progress-text">准备中…</div>
 </div>
 
-<main id="main">
-  <aside id="sidebar">
-    <div class="side-title">源文件 <span id="side-count"></span></div>
-    <ul id="file-list"></ul>
-  </aside>
-  <div id="side-split" title="拖动调整栏宽"></div>
-
-  <section id="content">
-    <div id="empty-state">
-      <div class="hero">🧬</div>
-      <h2>选择文件或目录开始检测</h2>
-      <p>支持图片（jpg / png / webp / gif / bmp / tiff）与文档
-        （docx / pptx / xlsx / pdf / doc / ppt / xls，自动抽取内嵌图片）。</p>
-      <ul>
-        <li><b>图片内重复</b>——同一张图内部的重复视野 / 拼贴（免分割，自动避开文字与底色）</li>
-        <li><b>图片间相似</b>——文件内与跨文件的同源 / 复用图片对</li>
-        <li><b>取证标记</b>——PS 编辑痕迹、AI 生成嫌疑、元数据与重压缩异常（启发式分级置信度）</li>
-      </ul>
-    </div>
-
-    <nav id="tabs" hidden>
-      <button data-tab="similar" class="tab active">图片间相似 <span id="badge-similar"></span></button>
-      <button data-tab="intra" class="tab">图片内重复 <span id="badge-intra"></span></button>
-      <button data-tab="forensic" class="tab">取证标记 <span id="badge-forensic"></span></button>
-      <button data-tab="db" class="tab">特征库查重 <span id="badge-db"></span></button>
+<!-- ================================================== 模式一：单批分析（无状态） -->
+<div id="page-batch" class="mode-page">
+  <header id="topbar">
+    <div class="tb-row">
+      <button id="btn-file" class="btn">选择文件</button>
+      <button id="btn-dir" class="btn">选择目录</button>
+      <div id="source-label" class="source-label">未选择来源</div>
+      <label class="chk"><input type="checkbox" id="opt-intra" checked>图内重复</label>
+      <label class="chk"><input type="checkbox" id="opt-simil" checked>图间相似</label>
+      <label class="chk"><input type="checkbox" id="opt-forensic" checked>取证标记</label>
       <span class="flex1"></span>
-      <button id="btn-outdir" class="btn small" hidden>打开结果目录</button>
-    </nav>
-    <div id="tab-pages">
-      <div id="page-similar" class="page"></div>
-      <div id="page-intra" class="page" hidden></div>
-      <div id="page-forensic" class="page" hidden></div>
-      <div id="page-db" class="page" hidden>
-        <div id="db-ctl" class="db-ctl">
-          <div class="db-path-row">
-            <span class="muted">特征库：</span>
-            <code id="db-dir-label">未选择</code>
-            <button id="btn-db-dir" class="btn small">选择库目录</button>
-            <span id="db-stats" class="muted"></span>
+      <button id="btn-adv" class="btn small" title="NCC 阈值 / 最小内点 / 匹配设备">⚙ 参数<span id="adv-dot" class="adv-dot" hidden></span></button>
+      <button id="btn-run" class="btn primary">开始检测</button>
+    </div>
+    <div class="tb-row tb-adv" id="adv-panel" hidden>
+      <label class="chk" title="检出筛选门槛：NCC 低于此值的候选簇不判 verified。调低=更宽松（更多检出），调高=更严格">NCC阈值
+        <input type="number" id="opt-ncc" min="0.5" max="0.95" step="0.05" value="0.8" style="width:58px">
+      </label>
+      <label class="chk" title="几何簇最小内点数：越小越灵敏（噪声风险增加）">最小内点
+        <input type="number" id="opt-minin" min="8" max="64" step="4" value="16" style="width:52px">
+      </label>
+      <select id="opt-device" title="KNN 匹配设备">
+        <option value="auto">GPU 自动</option>
+        <option value="cpu">仅 CPU</option>
+      </select>
+      <span class="muted" style="font-size:12px">运行时覆盖配置文件与默认值；生效阈值随报告落盘</span>
+    </div>
+  </header>
+
+  <main id="main">
+    <aside id="sidebar">
+      <div class="side-title">源文件 <span id="side-count"></span></div>
+      <ul id="file-list"></ul>
+    </aside>
+    <div id="side-split" title="拖动调整栏宽"></div>
+
+    <section id="content">
+      <div id="empty-state">
+        <div class="hero">🧬</div>
+        <h2>选择文件或目录开始检测</h2>
+        <p>支持图片（jpg / png / webp / gif / bmp / tiff）与文档
+          （docx / pptx / xlsx / pdf / doc / ppt / xls，自动抽取内嵌图片）。</p>
+        <ul>
+          <li><b>图片内重复</b>——同一张图内部的重复视野 / 拼贴（免分割，自动避开文字/图表与底色）</li>
+          <li><b>图片间相似</b>——文件内与跨文件的同源 / 复用图片对</li>
+          <li><b>取证标记</b>——PS 编辑痕迹、AI 生成嫌疑、元数据与重压缩异常（启发式分级置信度）</li>
+        </ul>
+        <p class="muted" style="margin-top:14px;font-size:12.5px">无状态会话：不写特征库，报告落在输出目录。</p>
+      </div>
+
+      <nav id="tabs" hidden>
+        <button data-tab="similar" class="tab active">图片间相似 <span id="badge-similar"></span></button>
+        <button data-tab="intra" class="tab">图片内重复 <span id="badge-intra"></span></button>
+        <button data-tab="forensic" class="tab">取证标记 <span id="badge-forensic"></span></button>
+        <span class="flex1"></span>
+        <button id="btn-outdir" class="btn small" hidden>打开结果目录</button>
+      </nav>
+      <div id="tab-pages">
+        <div id="page-similar" class="page"></div>
+        <div id="page-intra" class="page" hidden></div>
+        <div id="page-forensic" class="page" hidden></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ================================================== 模式二：特征库（有状态，来源单元） -->
+<div id="page-library" class="mode-page" hidden>
+  <div class="lib-layout">
+    <aside id="lib-sidebar">
+      <div class="lib-dir-row">
+        <span class="side-title" style="margin:0">特征库</span>
+        <code id="db-dir-label">未选择</code>
+        <button id="btn-db-dir" class="btn small" title="选择库目录">…</button>
+      </div>
+      <div id="db-stats" class="muted" style="font-size:12px;margin:4px 0 8px"></div>
+      <div class="lib-actions">
+        <button id="btn-lib-import" class="btn small primary">📥 导入文件为新来源</button>
+        <button id="btn-lib-import-dir" class="btn small">📥 目录导入</button>
+        <button id="btn-lib-verify" class="btn small" title="清单与哈希表一致性校验">✔ 校验</button>
+      </div>
+      <div class="side-title" style="margin-top:12px">来源单元 <span id="lib-source-count"></span></div>
+      <div id="source-list">
+        <div class="muted" style="font-size:12.5px;padding:8px 4px">
+          一次导入 = 一个来源单元（索引与元数据物理隔离，删除互不影响）。点击查看详情。
+        </div>
+      </div>
+    </aside>
+
+    <section id="lib-content">
+      <nav id="lib-tabs">
+        <button data-ltab="search" class="lib-tab active">🔍 以图查重</button>
+        <button data-ltab="source" class="lib-tab">📦 来源详情</button>
+      </nav>
+
+      <div id="lib-page-search" class="lib-pane">
+        <div class="q-row">
+          <button id="btn-db-query" class="btn">选择查询图…</button>
+          <div id="q-preview" class="q-preview" hidden>
+            <img id="q-thumb">
+            <div>
+              <div id="q-name" class="q-name"></div>
+              <div id="q-dim" class="muted" style="font-size:11.5px"></div>
+            </div>
           </div>
-          <div class="db-actions">
-            <button id="btn-db-index" class="btn">📥 入库（选文件/目录）</button>
-            <button id="btn-db-index-dir" class="btn">📥 入库（选目录）</button>
-            <button id="btn-db-query" class="btn primary">🔍 以图查重</button>
-          </div>
-          <div class="muted" style="font-size:12.5px">
-            入库会把图片/文档（自动抽图）的局部特征存入库分片，SHA 重复自动跳过；
-            查重对整图或<b>局部裁剪</b>都有效，命中后走与实时检测相同的验证闸，
-            可查看重复区域与特征点连线。
+          <span class="flex1"></span>
+          <label class="chk">NCC
+            <input type="number" id="lib-ncc" min="0.5" max="0.95" step="0.05" value="0.8" style="width:56px">
+          </label>
+          <label class="chk">内点
+            <input type="number" id="lib-minin" min="8" max="64" step="4" value="16" style="width:50px">
+          </label>
+          <label class="chk">TopK
+            <input type="number" id="lib-topk" min="1" max="30" step="1" value="8" style="width:46px">
+          </label>
+          <button id="btn-query-run" class="btn primary" disabled>检索</button>
+        </div>
+        <p class="muted" style="font-size:12.5px;margin:2px 0 0">
+          对整图或<b>局部裁剪</b>都有效；命中走与单批模式相同的验证闸与掩膜，
+          命中可追溯到 来源 → 文件 → 页/媒体名 → 区域。
+        </p>
+        <div id="db-results">
+          <div class="muted" style="padding:24px;text-align:center">选择查询图后检索。</div>
+        </div>
+      </div>
+
+      <div id="lib-page-source" class="lib-pane" hidden>
+        <div id="source-detail">
+          <div class="muted" style="padding:24px;text-align:center">
+            左侧选择一个来源单元查看图片清单与追溯链。
           </div>
         </div>
-        <div id="db-results"></div>
       </div>
-      <div id="page-detail" class="page" hidden></div>
+    </section>
+  </div>
+</div>
+
+<!-- ================================================== 设置 -->
+<div id="page-settings" class="mode-page" hidden>
+  <div class="settings-wrap">
+    <h3>常用默认值</h3>
+    <p class="muted" style="font-size:12.5px">
+      界面各处（单批 ⚙ 参数 / 特征库检索）的初始值。优先级：运行时输入 &gt; 此默认值 &gt; 配置文件 &gt; 内置默认。
+    </p>
+    <div class="settings-row">
+      <label class="chk">NCC阈值
+        <input type="number" id="def-ncc" min="0.5" max="0.95" step="0.05" value="0.8" style="width:60px">
+      </label>
+      <label class="chk">最小内点
+        <input type="number" id="def-minin" min="8" max="64" step="4" value="16" style="width:54px">
+      </label>
+      <label class="chk">检索 TopK
+        <input type="number" id="def-topk" min="1" max="30" step="1" value="8" style="width:50px">
+      </label>
+      <button id="btn-def-save" class="btn small primary">保存默认值</button>
+      <span id="def-status" class="muted"></span>
     </div>
-  </section>
-</main>
+
+    <h3 style="margin-top:26px">阈值配置文件（TOML）</h3>
+    <p class="muted" style="font-size:12.5px">
+      全量阈值外置文件；每次运行的生效配置整体写入 results.json 的 config_snapshot。
+    </p>
+    <div class="settings-row">
+      <code id="config-path-label">未选择</code>
+      <button id="btn-config-pick" class="btn small">选择/新建…</button>
+      <button id="btn-config-template" class="btn small">生成模板</button>
+      <button id="btn-config-save" class="btn small primary">保存</button>
+      <span id="config-status" class="muted"></span>
+    </div>
+    <textarea id="config-editor" spellcheck="false" placeholder="# 选择或生成配置文件后在此编辑；删除不想覆盖的行 = 使用内置默认"></textarea>
+  </div>
+</div>
+
+<!-- ================================================== 全局详情弹层（两模式共用查看器） -->
+<div id="detail-modal" hidden>
+  <div class="dm-inner">
+    <div class="detail-head">
+      <button class="btn small back-btn">← 返回</button>
+      <div class="stats"></div>
+      <span class="flex1"></span>
+      <button class="btn small dm-close" title="关闭 (Esc)">✕</button>
+    </div>
+    <div class="viewer-tools">
+      <label><input type="checkbox" id="vw-lines" checked> 特征点连线</label>
+      <label><input type="checkbox" id="vw-poly" checked> 重复区域</label>
+      <label><input type="checkbox" id="vw-dots" checked> 特征点</label>
+      <span class="flex1"></span>
+      <span>缩放</span><input type="range" id="vw-zoom" min="20" max="400" value="100">
+      <button class="btn small" id="vw-fit">适应窗口</button>
+      <button class="btn small" id="vw-original">1:1</button>
+      <span class="legend">源区<span class="box" style="background:rgba(80,150,255,.45)"></span>
+      重复区<span class="box" style="background:rgba(255,60,80,.45)"></span></span>
+    </div>
+    <div id="viewer-wrap"><canvas id="viewer"></canvas></div>
+  </div>
+</div>
 
 <script src="app.js"></script>
 </body>
