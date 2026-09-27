@@ -1,0 +1,14 @@
+{
+  "name": "copycatch",
+  "productName": "CopyCatch 学术图源核查",
+  "version": "1.0.0",
+  "description": "生物医学科研论文图片查重与取证（图片内重复 / 跨图同源 / PS·AI 痕迹）",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build-engine": "cd .. && python -m PyInstaller copycatch_engine.spec"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0"
+  }
+}

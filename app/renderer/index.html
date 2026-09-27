@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>CopyCatch 学术图源核查</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="brand">CopyCatch <span>学术图源核查</span></div>
+  <div class="source-box">
+    <button id="btn-file" class="btn">选择文件</button>
+    <button id="btn-dir" class="btn">选择目录</button>
+    <div id="source-label" class="source-label">未选择来源</div>
+  </div>
+  <div class="opts">
+    <label class="chk"><input type="checkbox" id="opt-intra" checked>图片内重复</label>
+    <label class="chk"><input type="checkbox" id="opt-simil" checked>图片间相似</label>
+    <label class="chk"><input type="checkbox" id="opt-forensic" checked>取证标记</label>
+    <select id="opt-device" title="KNN 匹配设备">
+      <option value="auto">GPU 自动</option>
+      <option value="cpu">仅 CPU</option>
+    </select>
+    <label class="chk" title="检出筛选门槛：NCC 低于此值的候选簇不判 verified。调低=更宽松（更多检出），调高=更严格">NCC阈值
+      <input type="number" id="opt-ncc" min="0.5" max="0.95" step="0.05" value="0.8" style="width:58px">
+    </label>
+    <label class="chk" title="几何簇最小内点数：越小越灵敏（噪声风险增加）">最小内点
+      <input type="number" id="opt-minin" min="8" max="64" step="4" value="16" style="width:52px">
+    </label>
+    <button id="btn-run" class="btn primary">开始检测</button>
+    <button id="btn-stop" class="btn danger" hidden>停止</button>
+  </div>
+</header>
+
+<div id="progress-row" hidden>
+  <div id="progress-bar"><div id="progress-fill"></div></div>
+  <div id="progress-text">准备中…</div>
+</div>
+
+<main id="main">
+  <aside id="sidebar">
+    <div class="side-title">源文件 <span id="side-count"></span></div>
+    <ul id="file-list"></ul>
+  </aside>
+  <div id="side-split" title="拖动调整栏宽"></div>
+
+  <section id="content">
+    <div id="empty-state">
+      <div class="hero">🧬</div>
+      <h2>选择文件或目录开始检测</h2>
+      <p>支持图片（jpg / png / webp / gif / bmp / tiff）与文档
+        （docx / pptx / xlsx / pdf / doc / ppt / xls，自动抽取内嵌图片）。</p>
+      <ul>
+        <li><b>图片内重复</b>——同一张图内部的重复视野 / 拼贴（免分割，自动避开文字与底色）</li>
+        <li><b>图片间相似</b>——文件内与跨文件的同源 / 复用图片对</li>
+        <li><b>取证标记</b>——PS 编辑痕迹、AI 生成嫌疑、元数据与重压缩异常（启发式分级置信度）</li>
+      </ul>
+    </div>
+
+    <nav id="tabs" hidden>
+      <button data-tab="similar" class="tab active">图片间相似 <span id="badge-similar"></span></button>
+      <button data-tab="intra" class="tab">图片内重复 <span id="badge-intra"></span></button>
+      <button data-tab="forensic" class="tab">取证标记 <span id="badge-forensic"></span></button>
+      <button data-tab="db" class="tab">特征库查重 <span id="badge-db"></span></button>
+      <span class="flex1"></span>
+      <button id="btn-outdir" class="btn small" hidden>打开结果目录</button>
+    </nav>
+    <div id="tab-pages">
+      <div id="page-similar" class="page"></div>
+      <div id="page-intra" class="page" hidden></div>
+      <div id="page-forensic" class="page" hidden></div>
+      <div id="page-db" class="page" hidden>
+        <div id="db-ctl" class="db-ctl">
+          <div class="db-path-row">
+            <span class="muted">特征库：</span>
+            <code id="db-dir-label">未选择</code>
+            <button id="btn-db-dir" class="btn small">选择库目录</button>
+            <span id="db-stats" class="muted"></span>
+          </div>
+          <div class="db-actions">
+            <button id="btn-db-index" class="btn">📥 入库（选文件/目录）</button>
+            <button id="btn-db-index-dir" class="btn">📥 入库（选目录）</button>
+            <button id="btn-db-query" class="btn primary">🔍 以图查重</button>
+          </div>
+          <div class="muted" style="font-size:12.5px">
+            入库会把图片/文档（自动抽图）的局部特征存入库分片，SHA 重复自动跳过；
+            查重对整图或<b>局部裁剪</b>都有效，命中后走与实时检测相同的验证闸，
+            可查看重复区域与特征点连线。
+          </div>
+        </div>
+        <div id="db-results"></div>
+      </div>
+      <div id="page-detail" class="page" hidden></div>
+    </div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>
