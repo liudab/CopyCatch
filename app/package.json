@@ -9,6 +9,6 @@
     "build-engine": "cd .. && python -m PyInstaller copycatch_engine.spec"
   },
   "devDependencies": {
-    "electron": "^33.0.0"
+    "electron": "^44.4.5"
   }
 }

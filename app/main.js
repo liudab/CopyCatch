@@ -33,7 +33,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,   // preload 仅用 ipcRenderer/contextBridge，可全沙箱
     },
   });
   win.setMenuBarVisibility(false);
