@@ -4,6 +4,8 @@ build_pyinstaller/
 dist/
 app/node_modules/
 *.log
+.mimosa/
+app/.mimosa/
 
 # 本地测试数据/特征库（含媒体副本，不入库）
 selftest_out/
