@@ -162,12 +162,20 @@ def natural_mask(img_bgr: np.ndarray, alpha: np.ndarray | None = None,
     overlay_px = int(overlay.sum())
     denom = thick_px + overlay_px
     content_ratio = 1.0 if denom == 0 else thick_px / denom
+    # 内容区绝对下限按图幅自适应（T27）：min_content_px=10000 是整图的标定值，
+    # 对小图/裁剪片段等比收紧会整层误杀（130×110 组织裁剪与 300×500 稀疏
+    # 点状荧光裁剪的 denom 5-9k 都曾被判低信息——查询侧特征归零、"以图
+    # 查重"失明，入库侧同样存不进特征）。≥0.25MP 图不变（0.04·面积 >
+    # 10000），小图按 4% 面积、下限 1500px；图表/UI 仍由双条件分支拦
+    # （实测 content_ratio≤0.13 且 strong≤5.4k，与绝对分支无关）。
+    min_content = min(float(m["min_content_px"]),
+                      max(1500.0, 0.04 * H * W))
     lap_full = np.abs(cv2.Laplacian(gray_full.astype(np.float32),
                                     cv2.CV_32F, ksize=3))
     strong_px = int(((lap_full > m["strong_thr"]) & keep).sum())
     low_info = ((content_ratio < m["low_info_thr"]
                  and strong_px < m["min_strong_px"])
-                or denom < m["min_content_px"])
+                or denom < min_content)
     return dict(keep=keep, overlay=overlay, flat=flat_full, low_info=bool(low_info),
                 ratios=dict(natural_ratio=round(int(keep.sum()) / (H * W), 4),
                             content_ratio=round(content_ratio, 4),

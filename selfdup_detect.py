@@ -50,6 +50,7 @@ import multiprocessing
 import os
 import sys
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 import cv2
@@ -299,6 +300,104 @@ def sift_match(imgA: np.ndarray, imgB: np.ndarray, min_inliers: int,
     return best
 
 
+def pair_clusters(chA: np.ndarray, chB: np.ndarray, min_inliers: int = 16,
+                  maskA: np.ndarray | None = None,
+                  maskB: np.ndarray | None = None, reproj: float = 3.0,
+                  max_clusters: int = 6,
+                  ladder=(0.75, 0.80, 0.85, 0.90, 0.92, 0.94),
+                  restarts: int = 3) -> list[dict]:
+    """两图迭代多簇抽取（图间局部相似，T28）。
+
+    图内路径的多簇杠杆（比值阶梯 × 迭代 RANSAC、抽出即移除内点继续）此前
+    没有图间版本——sift_match 只取单簇，高自相似点云（DAPI 核群）会把唯一
+    一次 RANSAC 锁到错误全局共识上、吸收真子区匹配（T16：错误共识 121 内点
+    NCC 0.047，真子区匹配不可见）。本函数对 direct + 两个镜像变体各抽簇：
+    每变体按阶梯由紧到松，每级迭代验证——簇 ≥min_inliers 即记录并移除其
+    内点继续，直到无簇或达上限。KNN 用 _knn 精确路径（GEMM，确定性）。
+    镜像簇在翻转坐标系内验证后折叠回原坐标。
+    restarts（T28b）：MAGSAC 在高自相似点云上"哪个共识胜出"随机（图片3↔
+    图片1 实测：一次运行抽到 159 内点真簇、另一次锁 64 内点噪声共识且吸收
+    真匹配后再无可抽簇）——固定种子集独立重启，合并按内点包围盒 IoU 去重，
+    真簇至少在一个重启里胜出。
+    返回按内点数降序的簇列表，每簇 dict(model, M, inliers, p1, p2,
+    variant, ratio_thr)，M/p2 均为 B 图原坐标系。"""
+    sift = cv2.SIFT_create(nfeatures=0, contrastThreshold=0.012, edgeThreshold=12)
+    kpA, deA = sift.detectAndCompute(chA, maskA)
+    if deA is None or len(kpA) < 8:
+        return []
+    ptsA = np.float32([k.pt for k in kpA])
+    if maskA is not None:
+        selA = [i for i, k in enumerate(kpA)
+                if maskA[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
+        ptsA, deA = ptsA[selA], deA[selA]
+    all_out: list[dict] = []
+    for restart in range(max(1, restarts)):
+        cv2.setRNGSeed(20260928 + restart)
+        out: list[dict] = []
+        for variant, flipcode in (("direct", None), ("mirror_h", 1),
+                                  ("mirror_v", 0)):
+            if len(out) >= max_clusters:
+                break
+            imgB = chB if flipcode is None else cv2.flip(chB, flipcode)
+            mB = maskB if flipcode is None else cv2.flip(maskB, flipcode)
+            kpB, deB = sift.detectAndCompute(imgB, mB)
+            if deB is None or len(kpB) < 8:
+                continue
+            ptsB = np.float32([k.pt for k in kpB])
+            if mB is not None:
+                selB = [i for i, k in enumerate(kpB)
+                        if mB[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
+                ptsB, deB = ptsB[selB], deB[selB]
+            if len(ptsA) < 8 or len(ptsB) < 8:
+                continue
+            idx, dist = _knn(deA, deB, 2, False)
+            valid = np.isfinite(dist[:, 0]) & (dist[:, 1] > 1e-6)
+            ia = np.where(valid)[0]
+            rt = dist[ia, 0] / dist[ia, 1]
+            ib = idx[ia, 0]
+            alive = np.ones(len(ia), bool)
+            hB2, wB2 = imgB.shape[:2]
+            for t in ladder:
+                while len(out) < max_clusters:
+                    cand = np.where(alive & (rt < t))[0]
+                    if len(cand) < min_inliers:
+                        break
+                    best = _geometry_verify(ptsA[ia[cand]], ptsB[ib[cand]],
+                                            chA.shape, imgB.shape, reproj)
+                    if best is None or best["inliers"] < min_inliers:
+                        break
+                    inl = best["inlier_mask"]
+                    sub = cand[inl]
+                    p1o = best["p1"][inl]
+                    p2o = best["p2"][inl]
+                    M = best["M"]
+                    if variant != "direct":
+                        M, p2o = _fold_mirror(M, p2o, variant, wB2, hB2)
+                    out.append(dict(model=best["model"], M=M,
+                                    inliers=int(best["inliers"]),
+                                    p1=p1o, p2=p2o, variant=variant,
+                                    ratio_thr=float(t)))
+                    alive[sub] = False
+        all_out.extend(out)
+    # 重启间去重：同变体、双侧内点包围盒 IoU>0.5 视为同一簇（取内点多者，
+    # 列表已按内点数降序，先到先得）
+    def _biou(p, q):
+        a = (p[:, 0].min(), p[:, 1].min(), p[:, 0].max(), p[:, 1].max())
+        b2 = (q[:, 0].min(), q[:, 1].min(), q[:, 0].max(), q[:, 1].max())
+        ix = max(0.0, min(a[2], b2[2]) - max(a[0], b2[0])) * \
+            max(0.0, min(a[3], b2[3]) - max(a[1], b2[1]))
+        ua = (a[2] - a[0]) * (a[3] - a[1]) + (b2[2] - b2[0]) * (b2[3] - b2[1]) - ix
+        return ix / ua if ua > 0 else 0.0
+    all_out.sort(key=lambda c: -c["inliers"])
+    kept: list[dict] = []
+    for c in all_out:
+        if not any(k["variant"] == c["variant"]
+                   and _biou(c["p1"], k["p1"]) > 0.5
+                   and _biou(c["p2"], k["p2"]) > 0.5 for k in kept):
+            kept.append(c)
+    return kept
+
+
 def _spread_ok(p1: np.ndarray, p2: np.ndarray, shapeA, shapeB) -> tuple[bool, float]:
     """内点空间展布检查：全挤在一条线/一个点的"一致簇"是退化匹配（旧版踩过）。"""
     hA, wA = shapeA[:2]
@@ -531,7 +630,9 @@ def _imread_with_alpha(path: str | Path) -> tuple[np.ndarray | None, np.ndarray 
     return _imread_with_alpha_bytes(data)
 
 
-def _imread_with_alpha_bytes(data: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
+def _imread_with_alpha_bytes(data: np.ndarray | bytes) -> tuple[np.ndarray | None, np.ndarray | None]:
+    if isinstance(data, (bytes, bytearray)):
+        data = np.frombuffer(data, np.uint8)
     img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED) if data.size else None
     if img is None:
         return None, None

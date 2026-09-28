@@ -43,6 +43,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+import cv2
 
 import selfdup_detect as sd
 import cc_model as ccm
@@ -570,29 +571,84 @@ class Library:
                 cimg, calpha = sd._imread_with_alpha(Path(source.dir) / im["media"])
                 if cimg is None or im.get("low_info"):
                     continue
-                fb = ccf.local_for_pair(cimg, self.cfg)
+                # 媒体副本保 RGBA：掩膜必须带 alpha（T28c——不带 alpha 时透明
+                # 像素的 RGB 残值会让 natural_mask 把真区域 keep 打到 0，
+                # 图片1 媒体副本实测 0.000 vs 0.350、真簇 159 内点消失）
+                fb = ccf.local_for_pair(
+                    cimg, self.cfg,
+                    mi=ccf.natural_mask(cimg, calpha, self.cfg))
                 if fa is None or fb is None:
                     continue
-                payload = ce.similar_pair(fa, fb, min_inliers, ncc_thr, rank_offset)
-                if payload is None:
-                    continue
-                matches.append(ccm.make_match(
-                    "library", side_q,
-                    ccm.make_side(None, self._asset_inline(source, im)),
-                    model=payload["model"], variant=payload["variant"],
-                    matrix=payload["matrix"], inliers=payload["inliers"],
-                    ncc=payload["ncc"], rank_ncc=payload["rank"],
-                    votes=cand["votes"],
-                    poly_a=payload["poly_a"], poly_b=payload["poly_b"],
-                    overlap_frac_a=payload["overlap_a"],
-                    overlap_frac_b=payload["overlap_b"],
-                    region_grown=payload["region_grown"],
-                    matches_sample=payload["matches_sample"],
-                    self_hit=(im["sha256"] == sha),
-                    result_id=f"l{len(matches)}",
-                    ncc_thr=ncc_thr, rank_offset=rank_offset))
-                if matches[-1]["verdict"]["level"] == ccm.VERIFIED:
-                    n_verified += 1
+                payloads = ce.similar_pair_multi(
+                    fa, fb, min_inliers, ncc_thr, rank_offset,
+                    imgA=img, imgB=cimg)
+                rej_taken = False
+                produced = False
+                for payload in payloads:
+                    match = ccm.make_match(
+                        "library", side_q,
+                        ccm.make_side(None, self._asset_inline(source, im)),
+                        model=payload["model"], variant=payload["variant"],
+                        matrix=payload["matrix"], inliers=payload["inliers"],
+                        ncc=payload["ncc"], rank_ncc=payload["rank"],
+                        votes=cand["votes"],
+                        poly_a=payload["poly_a"], poly_b=payload["poly_b"],
+                        overlap_frac_a=payload["overlap_a"],
+                        overlap_frac_b=payload["overlap_b"],
+                        region_grown=payload["region_grown"],
+                        matches_sample=payload["matches_sample"],
+                        self_hit=(im["sha256"] == sha),
+                        result_id=f"l{len(matches)}",
+                        ncc_thr=ncc_thr, rank_offset=rank_offset)
+                    if match["verdict"]["level"] == ccm.VERIFIED:
+                        matches.append(match)
+                        n_verified += 1
+                        produced = True
+                    elif match["verdict"]["level"] == ccm.CANDIDATE:
+                        matches.append(match)   # 候选同源：几何一致、相关中等
+                        produced = True
+                    elif not rej_taken:
+                        rej_taken = True  # 每对只保留最优一条近失证据
+                        matches.append(match)
+                # 粗扫候选层（T28e）：SIFT 尺度范围外的高保真缩放副本
+                # （≥4× 裁剪放大，重打分 ≥0.75）。注意：重度降采样的重
+                # 渲染（如图片2 灰框 ~100px 同视野）与无关点云在像素层
+                # 不可分（0.53 vs 0.5-0.6，模板/星座均无判别力），属语义
+                # 层工作，本层有意不放行——宁缺毋滥。
+                if not produced and cand["votes"] >= min_votes:
+                    cs = _coarse_scan(img, cimg)
+                    if cs is not None:
+                        wa = img.shape[0] * img.shape[1]
+                        wb = cimg.shape[0] * cimg.shape[1]
+                        pa = cs["poly_a"]
+                        pb = cs["poly_b"]
+                        matches.append(ccm.make_match(
+                            "library", side_q,
+                            ccm.make_side(None, self._asset_inline(source, im)),
+                            model="homography", variant="direct",
+                            matrix=cs["matrix"].tolist(), inliers=0,
+                            ncc=round(cs["score"], 4), rank_ncc=None,
+                            votes=cand["votes"],
+                            poly_a=[[float(v[0]), float(v[1])] for v in pa],
+                            poly_b=[[float(v[0]), float(v[1])] for v in pb],
+                            overlap_frac_a=round(
+                                abs(pa[:, 0].max()-pa[:, 0].min())
+                                * abs(pa[:, 1].max()-pa[:, 1].min()) / wa, 4),
+                            overlap_frac_b=round(
+                                abs(pb[:, 0].max()-pb[:, 0].min())
+                                * abs(pb[:, 1].max()-pb[:, 1].min()) / wb, 4),
+                            region_grown=False,
+                            matches_sample=[],
+                            self_hit=(im["sha256"] == sha),
+                            result_id=f"l{len(matches)}",
+                            ncc_thr=ncc_thr, rank_offset=rank_offset,
+                            force_level=ccm.CANDIDATE,
+                            reason=(f"低分辨率粗扫同源候选：模糊匹配相关 "
+                                    f"{cs['score']:.2f}（尺度≈"
+                                    f"{1/max(cs['matrix'][0][0], 1e-6):.1f}× "
+                                    f"{'放大' if cs['matrix'][0][0] > 1 else '缩小'}"
+                                    f"重渲染特征）——几何层无法成簇的高倍缩放"
+                                    f"副本，建议人工复核")))
 
         env = ccm.envelope(
             "library-search", qpath,
@@ -608,6 +664,91 @@ class Library:
                             query_features=nq,
                             sources_searched=len(self.sources))
         return env
+
+
+# ---------------------------------------------------------------- 粗扫候选层
+
+def _coarse_scan(qimg: np.ndarray, bimg: np.ndarray,
+                 small: int = 256, score_thr: float = 0.75) -> dict | None:
+    """低分辨率定位 + 全分辨率重打分的粗扫候选层（T28e）。定位 SIFT 尺度
+    范围（约 ≤3×）之外的高保真缩放副本（≥4×：裁剪放大/跨文档缩放）。
+    两段式：① 256px 阶梯尺度扫描（整幅+左右半幅，每尺度取 NMS 前 2 峰）
+    定位——此分辨率无判别力只取位置；② 回全分辨率 σ=3 匹配模糊度重算
+    Pearson——判别数在这里。实测校准：高保真 1:1 截取 0.85；重度降采样
+    重渲染（图片2 灰框 ~100×80px）0.53、无关点云图 0.5-0.6——**模糊重
+    渲染与无关点云在像素层不可分（模板/星座两法均无判别力），为语义层
+    工作**，阈值 0.75 只放高保真档。只作 candidate 证据，不冒充像素级。"""
+    gq = cv2.cvtColor(qimg, cv2.COLOR_BGR2GRAY) if qimg.ndim == 3 else qimg
+    gb = cv2.cvtColor(bimg, cv2.COLOR_BGR2GRAY) if bimg.ndim == 3 else bimg
+    gq = gq.astype(np.float32)
+    gb = gb.astype(np.float32)
+    kq = small / max(gq.shape)
+    kb = small / max(gb.shape)
+    sq = cv2.resize(gq, (int(gq.shape[1] * kq), int(gq.shape[0] * kq)),
+                    interpolation=cv2.INTER_AREA)
+    sb = cv2.resize(gb, (int(gb.shape[1] * kb), int(gb.shape[0] * kb)),
+                    interpolation=cv2.INTER_AREA)
+    H, W = sq.shape
+    tiles = [("whole", sq, np.array([[0, 0], [W, 0], [W, H], [0, H]], np.float32))]
+    tiles.append(("half_L", sq[:, :W // 2],
+                  np.array([[0, 0], [W // 2, 0], [W // 2, H], [0, H]], np.float32)))
+    tiles.append(("half_R", sq[:, W // 2:],
+                  np.array([[W // 2, 0], [W, 0], [W, H], [W // 2, H]], np.float32)))
+    aligns = []
+    for name, t0, box in tiles:
+        for s in np.geomspace(0.08, 1.7, 24):
+            t = cv2.resize(t0, (max(10, int(t0.shape[1] * s)),
+                                max(10, int(t0.shape[0] * s))),
+                           interpolation=cv2.INTER_AREA)
+            if t.shape[0] >= sb.shape[0] or t.shape[1] >= sb.shape[1]:
+                continue
+            r = cv2.matchTemplate(sb, t, cv2.TM_CCOEFF_NORMED).copy()
+            # 每尺度取抑制邻域后的前 2 个峰——此分辨率无绝对判别力
+            # （处处 0.7+），真对齐未必是全局最大，只保证在峰列表里
+            for _ in range(2):
+                _, mx, _, loc = cv2.minMaxLoc(r)
+                if mx < 0.5:
+                    break
+                aligns.append((float(mx), name, box, float(s), loc,
+                               (int(t.shape[1]), int(t.shape[0]))))
+                cv2.rectangle(r, (loc[0] - 12, loc[1] - 12),
+                              (loc[0] + 12, loc[1] + 12), -2.0, -1)
+    best = None
+    for _mx, name, box, s, (x0, y0), (tw, th) in aligns:   # 全部重打分
+        # 库内矩形（原图坐标）与查询 tile（原图坐标）
+        rx0, ry0 = x0 / kb, y0 / kb
+        rx1, ry1 = (x0 + tw) / kb, (y0 + th) / kb
+        qa = box / kq
+        qx0, qy0 = float(qa[:, 0].min()), float(qa[:, 1].min())
+        qx1, qy1 = float(qa[:, 0].max()), float(qa[:, 1].max())
+        rw, rh = max(8, int(rx1 - rx0)), max(8, int(ry1 - ry0))
+        lib_patch = gb[int(ry0):int(ry0) + rh, int(rx0):int(rx0) + rw]
+        if lib_patch.size < 400:
+            continue
+        qt = gq[int(qy0):int(qy1), int(qx0):int(qx1)]
+        q_patch = cv2.resize(qt, (rw, rh), interpolation=cv2.INTER_AREA)
+        a = cv2.GaussianBlur(q_patch, (0, 0), 3.0)
+        b = cv2.GaussianBlur(lib_patch, (0, 0), 3.0)
+        va = (a > 10) & (b > 10)          # 双侧非平凡（非纯黑画布）
+        if va.sum() < 300:
+            continue
+        aa, bb = a[va], b[va]
+        score = float(np.corrcoef(aa, bb)[0, 1])
+        if best is None or score > best["score"]:
+            best = dict(score=score, tile=name,
+                        poly_a=qa.astype(np.float32),
+                        poly_b=np.array([[rx0, ry0], [rx1, ry0],
+                                         [rx1, ry1], [rx0, ry1]], np.float32))
+    if best is None or best["score"] < score_thr:
+        return None
+    sx = (best["poly_b"][:, 0].max() - best["poly_b"][:, 0].min()) / \
+        max(best["poly_a"][:, 0].max() - best["poly_a"][:, 0].min(), 1e-6)
+    sy = (best["poly_b"][:, 1].max() - best["poly_b"][:, 1].min()) / \
+        max(best["poly_a"][:, 1].max() - best["poly_a"][:, 1].min(), 1e-6)
+    best["matrix"] = np.array(
+        [[sx, 0, float(best["poly_b"][:, 0].min())],
+         [0, sy, float(best["poly_b"][:, 1].min())], [0, 0, 1]], np.float32)
+    return best
 
 
 # ---------------------------------------------------------------- CLI

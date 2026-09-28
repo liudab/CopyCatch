@@ -185,7 +185,10 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
                 final.append((kind, s, e))
             final.sort(key=lambda t: t[1])
             for i, (kind, s, e) in enumerate(final):
-                img, alpha = decode(raw[s:e])
+                try:
+                    img, alpha = decode(raw[s:e])
+                except Exception:  # noqa: BLE001  签名扫描出的伪流解码即弃
+                    continue
                 if img is None or min(img.shape[:2]) < 24:
                     continue
                 rec = add_record(img, f"stream{i}.{kind}", "旧版Office", i,
@@ -440,6 +443,8 @@ def _feature_cache(records: list[dict], cfg: dict,
         img, alpha = sd._imread_with_alpha(Path(r["path"]))
         if img is None:
             continue
+        if mi is None:
+            mi = ccf.natural_mask(img, alpha, cfg)   # 回退分支同样带 alpha（T28c）
         feat = ccf.local_for_pair(img, cfg, mi)
         if feat is None:
             continue
@@ -447,60 +452,193 @@ def _feature_cache(records: list[dict], cfg: dict,
     return cache
 
 
-def similar_pair(fa: tuple, fb: tuple, min_inliers: int = 16,
-                 ncc_thr: float = 0.8, rank_offset: float = 0.05) -> dict | None:
-    """两图相似终验：SIFT + 双模型 RANSAC + Pearson/Spearman 双闸 + 区域增长，
-    与 intra 模式同一套验证闸（可信度一致）。阈值（min_inliers/ncc_thr）与
-    图内模式同源、外置可调——GUI 灵敏度控件对两条路径同等生效。
-    feats 元组 = (ch, mask_u8)：关键点级掩膜过滤（sd.sift_match）+ NCC
-    exclude（B 帧，与图内一致）——图间路径与图内同吃掩膜（阶段 3）。
-    返回核载荷（几何/相似度/区域/连线抽样），verdict 由调用方经
-    cc_model.make_match 统一给出；几何上无法成簇（含内点不足）返回 None。
-    双闸未过的"几何近失对"同样返回载荷（level=rejected），供灵敏度调参
-    时排查距离阈值多远的候选被拦。"""
-    chA, maskA = fa
-    chB, maskB = fb
-    m = sd.sift_match(chA, chB, min_inliers, maskA=maskA, maskB=maskB)
-    if m is None:
-        return None
-    hA, wA = chA.shape[:2]
-    hB, wB = chB.shape[:2]
-    cornersA = np.array([[0, 0], [wA, 0], [wA, hA], [0, hA]], np.float32)
-    cornersB = np.array([[0, 0], [wB, 0], [wB, hB], [0, hB]], np.float32)
-    Minv = sd.invert_model(m["M"])
-    if Minv is None:
-        return None
-    polyB = sd.clip_poly_rect(sd.transform_points(m["M"], cornersA), wB, hB)
-    polyA = sd.clip_poly_rect(sd.transform_points(Minv, cornersB), wA, hA)
-    if polyA is None or polyB is None:
-        return None
-    ncc, rank = sd.structure_correlations(
-        chA, chB, m["M"], polyB,
-        exclude=None if maskB is None else (maskB == 0))
-    level, _ = ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)
-    grown = None
-    if level == ccm.VERIFIED:
-        polyB_g = sd.grow_region(chA, chB, m["M"], polyB)
-        polyA_g = sd.grow_region(chB, chA, Minv, polyA)
-        grown = polyB_g is not None or polyA_g is not None
-        if polyB_g is not None:
-            polyB = polyB_g
-        if polyA_g is not None:
-            polyA = polyA_g
-    inl = m["inlier_mask"]
-    p1, p2 = m["p1"][inl], m["p2"][inl]
-    step = max(1, len(p1) // 300)
-    return dict(inliers=int(m["inliers"]), model=m["model"], variant=m["variant"],
-                ncc=None if ncc is None else round(ncc, 4),
-                rank=None if rank is None else round(rank, 4),
-                overlap_a=round(sd.poly_area(polyA) / (wA * hA), 4),
-                overlap_b=round(sd.poly_area(polyB) / (wB * hB), 4),
-                matrix=np.asarray(m["M"]).tolist(),
-                poly_a=[[float(v) for v in p] for p in polyA],
-                poly_b=[[float(v) for v in p] for p in polyB],
-                region_grown=grown,
-                matches_sample=[[float(a[0]), float(a[1]), float(b[0]), float(b[1])]
-                                for a, b in zip(p1[::step], p2[::step])][:300])
+def _bbox_iou(p1: np.ndarray, p2: np.ndarray) -> float:
+    """内点集包围盒 IoU——跨通道组合的簇去重（同一真簇在 gray 与 B 里
+    各发现一次，变换/内点几乎重合）。"""
+    a = (p1[:, 0].min(), p1[:, 1].min(), p1[:, 0].max(), p1[:, 1].max())
+    b = (p2[:, 0].min(), p2[:, 1].min(), p2[:, 0].max(), p2[:, 1].max())
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * \
+        max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - ix
+    return ix / ua if ua > 0 else 0.0
+
+
+def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
+                       ncc_thr: float = 0.8, rank_offset: float = 0.05,
+                       imgA: np.ndarray | None = None,
+                       imgB: np.ndarray | None = None,
+                       max_clusters: int = 6) -> list[dict]:
+    """两图相似终验（多簇版，T28）：sd.pair_clusters 迭代抽簇，每簇独立
+    过 Pearson/Spearman 双闸 + 多通道复验 + 区域增长，坐标折回原图。
+    图间的局部重复（子区复用）自此与图内同等可见——单簇版会把唯一一次
+    RANSAC 锁在高自相似点云的错误全局共识上（T16），真子区匹配被吸收。
+    feats 元组 = (ch, mask_u8)；imgA/imgB（可选 BGR）供失败簇的 B/G/R
+    九通道复验；双侧均 <0.4MP 的小图对先 2× 升采样（T26 同法）。
+    返回载荷列表（按内点数降序，verified 与 rejected 都在——调用方决定
+    取舍：verified 全收，rejected 每对只保留最优一条作近失证据）。"""
+    chA0, maskA0 = fa
+    chB0, maskB0 = fb
+    hA, wA = chA0.shape[:2]
+    hB, wB = chB0.shape[:2]
+    # 小图对升采样：两侧同倍缩放保持相对尺度（只升一侧会破坏尺度对齐）
+    up = 2 if (hA * wA < 400_000 and hB * wB < 400_000) else 1
+    if up > 1:
+        chA = cv2.resize(chA0, (wA * up, hA * up), interpolation=cv2.INTER_CUBIC)
+        chB = cv2.resize(chB0, (wB * up, hB * up), interpolation=cv2.INTER_CUBIC)
+        maskA = cv2.resize(maskA0, (wA * up, hA * up),
+                           interpolation=cv2.INTER_NEAREST) if maskA0 is not None else None
+        maskB = cv2.resize(maskB0, (wB * up, hB * up),
+                           interpolation=cv2.INTER_NEAREST) if maskB0 is not None else None
+        if imgA is not None:
+            imgA = cv2.resize(imgA, (wA * up, hA * up), interpolation=cv2.INTER_CUBIC)
+        if imgB is not None:
+            imgB = cv2.resize(imgB, (wB * up, hB * up), interpolation=cv2.INTER_CUBIC)
+    else:
+        chA, chB, maskA, maskB = chA0, chB0, maskA0, maskB0
+    # 几何发现通道组合（T28）：单靠两图各自的"全图最佳通道"会漏局部重复
+    # ——局部内容所在通道未必是整图方差最大者（图片3 的 DAPI 信号在 B
+    # 通道、整图最佳却是 gray；图内路径同教训"通道覆盖必须是 3"）。提供
+    # BGR 原图时用同通道 4 组合（gray/B/G/R）各抽簇后跨组合去重；换色
+    # 副本由逐簇多通道复验兜底。imgA/imgB 缺席时退回单通道发现。
+    _mpx = 120 if up > 1 else None
+    forbid = None if maskB is None else (maskB == 0)
+    clusters: list[dict] = []
+    if imgA is not None and imgB is not None \
+            and imgA.ndim == 3 and imgB.ndim == 3:
+        grayA = cv2.cvtColor(imgA, cv2.COLOR_BGR2GRAY)
+        grayB = cv2.cvtColor(imgB, cv2.COLOR_BGR2GRAY)
+        chansA = {"gray": grayA, "B": imgA[:, :, 0],
+                  "G": imgA[:, :, 1], "R": imgA[:, :, 2]}
+        chansB = {"gray": grayB, "B": imgB[:, :, 0],
+                  "G": imgB[:, :, 1], "R": imgB[:, :, 2]}
+        for cn in ("gray", "B", "G", "R"):
+            found = sd.pair_clusters(chansA[cn], chansB[cn], min_inliers,
+                                     maskA, maskB, max_clusters=max_clusters)
+            for c in found:
+                c["channel"] = f"{cn}->{cn}"
+            clusters.extend(found)
+            if len(clusters) >= max_clusters * 2:
+                break
+            # 早停：已有簇通过像素终验时不再尝试其余通道组合（多数真命中
+            # gray 就能发现；换色副本才需要后面组合——它们另有逐簇复验兜底）
+            if found and any(
+                    ccm.dual_gate(
+                        *sd.structure_correlations(
+                            chansA[cn], chansB[cn], c["M"],
+                            sd.clip_poly_rect(sd.transform_points(
+                                c["M"], np.array(
+                                    [[0, 0], [chansA[cn].shape[1], 0],
+                                     [chansA[cn].shape[1], chansA[cn].shape[0]],
+                                     [0, chansA[cn].shape[0]]], np.float32)),
+                                chansB[cn].shape[1], chansB[cn].shape[0]),
+                            exclude=forbid, min_px=_mpx),
+                        ncc_thr, rank_offset)[0] == ccm.VERIFIED
+                    for c in found if c["variant"] == "direct"):
+                break
+    else:
+        clusters = sd.pair_clusters(chA, chB, min_inliers, maskA, maskB,
+                                    max_clusters=max_clusters)
+    # 跨组合去重：同一真簇会在多个通道组合里被重复发现（gray 与 B 等）。
+    # 按内点数降序，保留与已选簇（同变体）双侧内点包围盒 IoU 均 <0.3 者。
+    clusters.sort(key=lambda c: -c["inliers"])
+    kept: list[dict] = []
+    for c in clusters:
+        dup = False
+        for k in kept:
+            if k["variant"] != c["variant"]:
+                continue
+            if (_bbox_iou(c["p1"], k["p1"]) > 0.3
+                    and _bbox_iou(c["p2"], k["p2"]) > 0.3):
+                dup = True
+                break
+        if not dup:
+            kept.append(c)
+    clusters = kept[:max_clusters]
+    if not clusters:
+        return []
+    hA2, wA2 = chA.shape[:2]
+    hB2, wB2 = chB.shape[:2]
+    cornersA = np.array([[0, 0], [wA2, 0], [wA2, hA2], [0, hA2]], np.float32)
+    cornersB = np.array([[0, 0], [wB2, 0], [wB2, hB2], [0, hB2]], np.float32)
+    payloads = []
+    for c in clusters:
+        Minv = sd.invert_model(c["M"])
+        if Minv is None:
+            continue
+        polyB = sd.clip_poly_rect(sd.transform_points(c["M"], cornersA), wB2, hB2)
+        polyA = sd.clip_poly_rect(sd.transform_points(Minv, cornersB), wA2, hA2)
+        if polyA is None or polyB is None:
+            continue
+        ncc, rank = sd.structure_correlations(
+            chA, chB, c["M"], polyB, exclude=forbid, min_px=_mpx)
+        level, _ = ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)
+        if level != ccm.VERIFIED and imgA is not None and imgB is not None \
+                and imgA.ndim == 3 and imgB.ndim == 3:
+            for cn in "BGR":
+                for cm in "BGR":
+                    ncc2, rank2 = sd.structure_correlations(
+                        imgA[:, :, "BGR".index(cn)],
+                        imgB[:, :, "BGR".index(cm)],
+                        c["M"], polyB, exclude=forbid, min_px=_mpx)
+                    if ncc2 is None:
+                        continue
+                    if ((ncc is None)
+                            or (ncc2 > ncc + 0.02)
+                            or (rank2 is not None and rank is not None
+                                and rank2 > rank + 0.02)):
+                        ncc, rank = ncc2, rank2
+            level, _ = ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)
+        # 降质副本模糊复验（T28d）：高倍缩小/重压缩的同视野副本在原生分辨
+        # 率上 NCC 崩塌（图片2 框内子区 8-16× 缩放渲染实测 0.33，σ16 匹配
+        # 模糊度后 0.53）；未过闸的簇用递增 σ 双侧同模糊重算 NCC 取最优。
+        # 真低频结构从中受益，点云噪声共识不受（无低频对齐），有判别力。
+        # 模糊通道封顶 candidate——低频一致是"同内容"的中等证据，不冒充
+        # 像素级 verified。
+        blur_ncc = None
+        if level != ccm.VERIFIED and ncc is not None and ncc >= 0.15:
+            for sigma in (4.0, 8.0, 16.0):
+                bA = cv2.GaussianBlur(chA, (0, 0), sigma)
+                bB = cv2.GaussianBlur(chB, (0, 0), sigma)
+                n2, r2 = sd.structure_correlations(
+                    bA, bB, c["M"], polyB, exclude=forbid, min_px=_mpx)
+                if n2 is not None and (blur_ncc is None or n2 > blur_ncc):
+                    blur_ncc, blur_rank = n2, r2
+            if blur_ncc is not None and blur_ncc > (ncc or -1):
+                ncc, rank = blur_ncc, blur_rank if blur_rank is not None else rank
+                level, _ = ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)
+                if level == ccm.VERIFIED:
+                    level = ccm.CANDIDATE   # 模糊通道封顶：不给像素级结论
+        grown = None
+        if level == ccm.VERIFIED:
+            polyB_g = sd.grow_region(chA, chB, c["M"], polyB)
+            polyA_g = sd.grow_region(chB, chA, Minv, polyA)
+            grown = polyB_g is not None or polyA_g is not None
+            if polyB_g is not None:
+                polyB = polyB_g
+            if polyA_g is not None:
+                polyA = polyA_g
+        if up > 1:
+            k = 1.0 / up
+            M_out = sd._unscale_matrix(np.asarray(c["M"]), k)
+            polyA, polyB = polyA * k, polyB * k
+            p1, p2 = c["p1"] * k, c["p2"] * k
+        else:
+            M_out = c["M"]
+            p1, p2 = c["p1"], c["p2"]
+        step = max(1, len(p1) // 300)
+        payloads.append(dict(
+            inliers=int(c["inliers"]), model=c["model"], variant=c["variant"],
+            ncc=None if ncc is None else round(ncc, 4),
+            rank=None if rank is None else round(rank, 4),
+            overlap_a=round(sd.poly_area(polyA) / (wA * hA), 4),
+            overlap_b=round(sd.poly_area(polyB) / (wB * hB), 4),
+            matrix=np.asarray(M_out).tolist(),
+            poly_a=[[float(v) for v in p] for p in polyA],
+            poly_b=[[float(v) for v in p] for p in polyB],
+            region_grown=grown,
+            matches_sample=[[float(a[0]), float(a[1]), float(b[0]), float(b[1])]
+                            for a, b in zip(p1[::step], p2[::step])][:300]))
+    return payloads
 
 
 def candidate_pairs(records: list[dict], feats: dict, cfg: dict):
@@ -509,7 +647,7 @@ def candidate_pairs(records: list[dict], feats: dict, cfg: dict):
              参与身份判定：规格"只保留全局特征"=哈希层仍可用）；
     verify —— 仅对双方都有局部特征的资产对枚举，超过 full_pair_cap 对时
              dHash 预筛（同文件/同尺寸/海明距 ≤ dhash_thr 入池）。
-    哈希/全局层只产候选、不做结论——verified 一律出自 similar_pair 终验。
+    哈希/全局层只产候选、不做结论——verified 一律出自 similar_pair_multi 终验。
     阶段 4 的索引投票策略与本函数同接口互换（ARCHITECTURE.md §3.2/§3.3）。"""
     cand = cfg["candidates"]
     ids = [r["id"] for r in records if r["id"] in feats]
@@ -544,7 +682,7 @@ def candidate_pairs(records: list[dict], feats: dict, cfg: dict):
 
 def detect_similar(records: list[dict], feats: dict, cfg: dict) -> list[dict]:
     """文件内两两 + 跨文件两两：candidate_pairs（exact + 暴力两层）→
-    similar_pair 终验。输出统一 MatchResult(kind=cross)：exact 身份 /
+    similar_pair_multi 终验（多簇：局部重复每簇一条）。输出统一 MatchResult(kind=cross)：exact 身份 /
     verified / 几何近失 rejected。阈值全部来自 cfg。"""
     v = cfg["verify"]
     out = []
@@ -556,20 +694,31 @@ def detect_similar(records: list[dict], feats: dict, cfg: dict) -> list[dict]:
             ra["width"], ra["height"], rb["width"], rb["height"],
             same_file=same_file, result_id=f"s{len(out)}"))
     for a, b, same_file in verify_pairs:
-        res = similar_pair(feats[a], feats[b], v["min_inliers"],
-                           v["ncc_thr"], v["rank_offset"])
-        if res is None:
-            continue
-        out.append(ccm.make_match(
-            "cross", ccm.make_side(a), ccm.make_side(b),
-            model=res["model"], variant=res["variant"], matrix=res["matrix"],
-            inliers=res["inliers"], ncc=res["ncc"], rank_ncc=res["rank"],
-            poly_a=res["poly_a"], poly_b=res["poly_b"],
-            overlap_frac_a=res["overlap_a"], overlap_frac_b=res["overlap_b"],
-            region_grown=res["region_grown"],
-            matches_sample=res["matches_sample"], same_file=same_file,
-            result_id=f"s{len(out)}",
-            ncc_thr=v["ncc_thr"], rank_offset=v["rank_offset"]))
+        ra, rb = by_id[a], by_id[b]
+        imgA = sd._imread_with_alpha(Path(ra["path"]))[0]
+        imgB = sd._imread_with_alpha(Path(rb["path"]))[0]
+        payloads = similar_pair_multi(
+            feats[a], feats[b], v["min_inliers"], v["ncc_thr"], v["rank_offset"],
+            imgA=imgA if imgA is not None else None,
+            imgB=imgB if imgB is not None else None)
+        del imgA, imgB
+        rej_taken = False
+        for res in payloads:
+            made = ccm.make_match(
+                "cross", ccm.make_side(a), ccm.make_side(b),
+                model=res["model"], variant=res["variant"], matrix=res["matrix"],
+                inliers=res["inliers"], ncc=res["ncc"], rank_ncc=res["rank"],
+                poly_a=res["poly_a"], poly_b=res["poly_b"],
+                overlap_frac_a=res["overlap_a"], overlap_frac_b=res["overlap_b"],
+                region_grown=res["region_grown"],
+                matches_sample=res["matches_sample"], same_file=same_file,
+                result_id=f"s{len(out)}",
+                ncc_thr=v["ncc_thr"], rank_offset=v["rank_offset"])
+            if made["verdict"]["level"] not in (ccm.VERIFIED, ccm.CANDIDATE):
+                if rej_taken:
+                    continue        # 每对只保留最优一条近失证据，防淹没
+                rej_taken = True
+            out.append(made)
     return out
 
 

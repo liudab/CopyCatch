@@ -34,9 +34,15 @@ _RANK_PEARSON_FLOOR = 0.5
 
 def dual_gate(ncc, rank_ncc, ncc_thr, rank_offset=0.05):
     """像素级双闸：Pearson ≥ ncc_thr，或 rank ≥ ncc_thr+rank_offset 且
-    Pearson ≥ 0.5。返回 (level, reason)。ncc=None 表示结构像素不足、
-    不给像素级结论。cross / library 路径的终验判定必须经此函数，
-    与 selfdup_detect 图内闸语义一致（同阈值同结论）。"""
+    Pearson ≥ 0.5。返回 (level, reason)。三态（T28b）：
+    verified —— 双闸通过；
+    candidate —— 未过双闸但几何一致且像素相关中等（Pearson≥0.45 或
+      rank≥0.5）：重渲染/重采样/缩放过的真实副本常落在此区间（图片3↔
+      图片1 首次终验 0.51 即真实截取，对齐后 0.9998），埋掉会漏检——
+      以"候选同源"呈现供人工复核，不冒充像素级结论；
+    rejected —— 相关不足或结构像素不足。
+    cross / library 路径的终验判定必须经此函数，与 selfdup_detect 图内闸
+    语义一致（同阈值同结论）。"""
     if ncc is None:
         return REJECTED, ("结构像素不足（证据下限按图幅分档：≥0.4MP 为 300px，"
                           "小图 120px），几何一致但纹理不足，不给像素级结论")
@@ -48,6 +54,10 @@ def dual_gate(ncc, rank_ncc, ncc_thr, rank_offset=0.05):
                           f"（单调色调差通道）且 Pearson {ncc:.3f} ≥ "
                           f"{_RANK_PEARSON_FLOOR}（双闸通过）")
     rank_txt = "None" if rank_ncc is None else f"{rank_ncc:.3f}"
+    if ncc >= 0.45 or (rank_ncc is not None and rank_ncc >= 0.5):
+        return CANDIDATE, (f"几何一致、像素相关中等（Pearson {ncc:.3f}，rank "
+                           f"{rank_txt} < {ncc_thr + rank_offset:.2f}）——可能是"
+                           f"重渲染/缩放/通道差异的副本，供人工复核")
     return REJECTED, (f"Pearson NCC {ncc:.3f} < {ncc_thr:.2f}，"
                       f"rank {rank_txt} < {ncc_thr + rank_offset:.2f}（双闸未过）")
 
@@ -102,13 +112,18 @@ def make_match(kind, side_a, side_b, *, model, variant, matrix, inliers,
                poly_a=None, poly_b=None, overlap_frac_a=None,
                overlap_frac_b=None, region_grown=None, matches_sample=None,
                same_file=None, self_hit=False, extra=None, result_id=None,
-               ncc_thr=None, rank_offset=0.05):
+               ncc_thr=None, rank_offset=0.05,
+               force_level=None, reason=None):
     """组装统一 MatchResult。verdict 由 dual_gate 计算（阈值已知时）或由
     调用方给定（图内路径沿用算法内部的判定，但 reason 仍按同一闸复算，
-    保证阈值语义一致）。extra 存各 kind 的原始调试字段（cluster/channel
+    保证阈值语义一致）。force_level/reason：调用方的非闸判定覆盖（如库
+    检索的粗扫候选层——证据形态不在双闸覆盖内，显式降格为 candidate）。
+    extra 存各 kind 的原始调试字段（cluster/channel
     等）——原始值一律保留。"""
     ttype = transform_type_of(model, variant)
-    if ttype == "identity":
+    if force_level is not None:
+        level = force_level
+    elif ttype == "identity":
         level, reason = VERIFIED, "内容哈希逐字节相同（SHA-256 身份，非相似性推断）"
     elif ncc_thr is not None:
         level, reason = dual_gate(ncc, rank_ncc, ncc_thr, rank_offset)

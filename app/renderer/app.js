@@ -334,6 +334,8 @@ function openDetailModal(statsHtml, backFn) {
   if (modal._esc) window.removeEventListener('keydown', modal._esc);
   modal.hidden = false;
   modal.querySelector('.stats').innerHTML = statsHtml;
+  // 清掉上一次详情（图内复用总览）插入的簇 chips，防止跨详情类型残留
+  modal.querySelectorAll('.cluster-chips').forEach((el) => el.remove());
   const close = () => {
     if (modal._esc) window.removeEventListener('keydown', modal._esc);
     modal._esc = null;
@@ -553,9 +555,10 @@ async function showIntraDetail(entry) {
     <span>${shortName(r.name, 30)}（${r.src_kind} · ${shortName(r.src_file, 28)}）</span>
     <span class="muted">同色选区=同一复用对，连线=其特征点对应</span>`,
     () => showTab("intra"));
-  // 簇 chips（开关 + 统计）
+  // 簇 chips（开关 + 统计）；每次打开重建，先移除上一份防重复堆叠
+  document.querySelectorAll("#detail-modal .cluster-chips").forEach((el) => el.remove());
   const chipBox = document.createElement("div");
-  chipBox.className = "viewer-tools";
+  chipBox.className = "viewer-tools cluster-chips";
   chipBox.innerHTML = ms.map((p, i) => `
     <button class="btn small cluster-chip" data-ci="${i}"
       style="border-color:hsl(${(i * 47 + 13) % 360} 88% 60%);">
@@ -840,8 +843,50 @@ function renderDbResults(r) {
         <div class="meta muted" style="margin-top:4px">${shortName(v.src_file, 36)}</div>
       </div>`;
       }).join("") + "</div>";
-  } else if (!exactM.length) {
-    html += '<div class="muted">库中未发现同源或重复内容。</div>';
+  }
+  const rejected = (r.matches || []).filter(
+    (m) => m.verdict.level === "rejected" && !isExact(m));
+  const candM = (r.matches || []).filter(
+    (m) => m.verdict.level === "candidate" && !isExact(m));
+  if (candM.length) {
+    html += `<h3 class="sec">🟡 候选同源（几何一致、像素相关中等——可能重渲染/缩放，供复核）</h3>
+      <div class="card-grid">` + candM.map((m) => {
+        const v = sideAsset(m.side_b);
+        return `
+      <div class="card" style="opacity:.92">
+        <div class="thumbs">
+          <img src="${api.mediaUrl(qa.path)}">
+          <img src="${api.mediaUrl(v.path)}">
+        </div>
+        <div class="title">查询图 ⟷ ${shortName(v.name, 20)}</div>
+        <div class="meta">
+          <span class="badge org">候选</span>
+          <span>内点 ${m.geometry.inliers}</span><span>NCC ${m.similarity.ncc}</span>
+          <span>重叠 ${fmtPct(m.regions.overlap_frac_a)} / ${fmtPct(m.regions.overlap_frac_b)}</span>
+          <span class="muted">票 ${m.similarity.votes}</span>
+        </div>
+        <div class="meta muted" style="margin-top:4px">${m.verdict.reason}</div>
+      </div>`;
+      }).join("") + "</div>";
+  }
+  if (rejected.length) {
+    html += `<h3 class="sec">🚫 未通过终验的相似候选（${rejected.length}）——非重复</h3>
+      <div class="forensic-list">` + rejected.map((m) => {
+        const v = sideAsset(m.side_b);
+        return `
+        <div class="f-item"><div class="head">
+          <span class="badge">${m.geometry.transform_type || "?"}</span>
+          <div>${shortName(v.name, 36)}
+            <div class="muted" style="font-size:12px">票 ${m.similarity.votes ?? 0} · 内点 ${m.geometry.inliers ?? 0}${m.similarity.ncc != null ? ` · NCC ${m.similarity.ncc}` : ""}</div>
+          </div>
+          <span class="muted" style="font-size:11.5px;flex:1">${m.verdict.reason}</span>
+        </div></div>`;
+      }).join("") + "</div>";
+  }
+  if (!exactM.length && !verified.length && !candM.length) {
+    html += '<div class="muted">库中未发现同源或重复内容。</div>'
+      + '<div class="muted" style="font-size:12px;margin-top:6px">提示：请确认查询图的内容已随某次导入进入特征库'
+      + '（查询图本身不需要入库；若其内容在库中无同源副本，这就是正确结论）。</div>';
   }
   box.innerHTML = html;
   box.querySelectorAll("[data-open]").forEach((el) => {
