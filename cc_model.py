@@ -38,7 +38,8 @@ def dual_gate(ncc, rank_ncc, ncc_thr, rank_offset=0.05):
     不给像素级结论。cross / library 路径的终验判定必须经此函数，
     与 selfdup_detect 图内闸语义一致（同阈值同结论）。"""
     if ncc is None:
-        return REJECTED, "结构像素不足（<300），几何一致但纹理不足，不给像素级结论"
+        return REJECTED, ("结构像素不足（证据下限按图幅分档：≥0.4MP 为 300px，"
+                          "小图 120px），几何一致但纹理不足，不给像素级结论")
     if ncc >= ncc_thr:
         return VERIFIED, f"Pearson NCC {ncc:.3f} ≥ {ncc_thr:.2f}（双闸通过）"
     if rank_ncc is not None and rank_ncc >= ncc_thr + rank_offset \

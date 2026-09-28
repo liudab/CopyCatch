@@ -121,7 +121,14 @@ def natural_mask(img_bgr: np.ndarray, alpha: np.ndarray | None = None,
     if segs is not None:
         thick = max(2, int(float(m["line_band_px"]) / s))
         canvas = np.zeros((hs, ws), np.uint8)
+        skew = float(m.get("line_max_skew", 0.2))
         for x1, y1, x2, y2 in np.asarray(segs).reshape(-1, 4):
+            # 只取近水平/垂直段：斜向长线多为自然纹理边缘链（显微斑驳背景
+            # 被 Canny+Hough(maxLineGap) 缝合），不是图件 chrome；发表图的
+            # 轴线/表格线/面板框轴对齐。旋转图的斜线由基础掩膜细条规则兜底。
+            dx, dy = abs(x2 - x1), abs(y2 - y1)
+            if min(dx, dy) > skew * max(dx, dy):
+                continue
             cv2.line(canvas, (int(x1), int(y1)), (int(x2), int(y2)),
                      255, thick)
         lines_small = canvas > 0

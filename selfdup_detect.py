@@ -367,7 +367,8 @@ def poly_area(poly: np.ndarray) -> float:
 
 def structure_correlations(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
                            polyB: np.ndarray,
-                           exclude: np.ndarray | None = None) -> tuple[float | None, float | None]:
+                           exclude: np.ndarray | None = None,
+                           min_px: int | None = None) -> tuple[float | None, float | None]:
     """在重叠多边形内的结构像素上同时算 Pearson NCC 与 Spearman 秩相关。
     只认核点/边缘，黑底不参与——荧光图 TM/NCC 虚高陷阱的防护层。
     两侧先做 σ=1 轻度高斯模糊：抵消变换重采样的亚像素抖动与量化噪声
@@ -387,17 +388,23 @@ def structure_correlations(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
     # 内缩 2px：多边形边界处存在重采样/裁边过渡像素，不参与验证
     mask = cv2.erode(mask, np.ones((5, 5), np.uint8))
     forb = np.zeros((hB, wB), bool) if exclude is None else exclude.astype(bool)
-    if int(mask.sum()) // 255 < 300:
+    # 像素证据下限按图幅分档：300px 是多 MP 大图的标定值，对 <0.4MP 的小图
+    # 相当于把证据要求按占比收紧约 6 倍——同物理内容的小图重复区会被卡死
+    # （图片5 红框凸包 in_ov≈3000 恰好差一步到 P90 结构像素 300）。
+    # min_px：显式覆盖（T26 升采样路径传 120——升采样后图幅超 0.4MP 会
+    # 误跳回 300 档，而小凸包的真实证据仍按小图计）。
+    floor = min_px if min_px is not None else (300 if hB * wB >= 400_000 else 120)
+    if int(mask.sum()) // 255 < floor:
         return None, None
     warpA = cv2.GaussianBlur(warpA, (0, 0), 1.0)
     chBs = cv2.GaussianBlur(chB, (0, 0), 1.0)
     lapB = np.abs(cv2.Laplacian(chBs, cv2.CV_32F, ksize=3))
     in_ov = lapB[(mask > 0) & ~forb]
-    if in_ov.size < 300:
+    if in_ov.size < floor:
         return None, None
     tau = max(3.0, float(np.percentile(in_ov, 90)))
     struct = (lapB > tau) & (mask > 0) & ~forb
-    if struct.sum() < 300:
+    if struct.sum() < floor:
         return None, None
     a = warpA[struct].astype(np.float32)
     b = chBs[struct].astype(np.float32)
@@ -595,8 +602,36 @@ def exclusion_mask(bgr: np.ndarray, alpha: np.ndarray | None = None) -> np.ndarr
     dt2 = cv2.distanceTransform(whiteish, cv2.DIST_L2, 5)
     big2 = np.bincount(lab2.ravel()[dt2.ravel() >= 8.0], minlength=n2)
     cond2_stroke = (long2 < s_thr) & (big2[1:] == 0)
+    # 上下文豁免：水印/标尺文字浮在画布上（组件环带=膨胀15px 内多为底色）；
+    # 亮场显微图里被密集暗斑切碎的亮组织小片（2-8px，图片5 红框区 96% 被
+    # 误杀）环带内全是暗斑/组织内容、没有底色。候选组件环带底色占比 <0.5
+    # → 不是浮在画布上的文字，豁免。暗底荧光的白色水印环带≈黑底 → 仍排除。
+    cand2 = cond2_small | cond2_stroke
+    if cand2.any():
+        # 画布=与图像边缘连通的连片底色（参数无关）。视野内部 ≥245 的散点
+        # 高光也是 nearbg，但从不贴边；按像素膨胀做环带会被散点涂满整区
+        # （图片5 红框区 dilate 覆盖率 1.0 而真实 nearbg 仅 2%）。
+        cn, clab = cv2.connectedComponents(nearbg.astype(np.uint8), 8)[:2]
+        border_labels = set(np.unique(np.concatenate([
+            clab[0, :], clab[-1, :], clab[:, 0], clab[:, -1]]))) - {0}
+        canvas = np.isin(clab, list(border_labels)) if border_labels \
+            else np.zeros_like(nearbg, bool)
+        ring_near = cv2.dilate(canvas.astype(np.uint8),
+                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)))
+        cnt2 = np.bincount(lab2.ravel(), minlength=n2)
+        share = (np.bincount(lab2.ravel(), weights=ring_near.ravel(), minlength=n2)
+                 / np.maximum(cnt2, 1))
+        # 邻域对比条件（15px 窗 std，组件均值）：文字笔画切碎的白片
+        # （黑字 vs 白底）邻域对比极高（合成 UI 实测 ~79）；亮场组织碎片
+        # 的斑驳/斑点邻域对比中等（图片5 实测 ~34）。
+        g15 = cv2.blur(g32, (15, 15))
+        g15sq = cv2.blur(g32 * g32, (15, 15))
+        lstd = np.sqrt(np.maximum(g15sq - g15 * g15, 0)).ravel()
+        lmean = (np.bincount(lab2.ravel(), weights=lstd, minlength=n2)
+                 / np.maximum(cnt2, 1))
+        cand2 = cand2 & ((share[1:] >= 0.5) | (lmean[1:] >= 60.0))
     lut2 = np.zeros(n2, np.uint8)
-    lut2[1:][cond2_small | cond2_stroke] = 1
+    lut2[1:][cand2] = 1
     text |= lut2[lab2]
     text = cv2.dilate(text, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9)))
     return ((valid & ~nearbg & (text == 0)).astype(np.uint8))
@@ -694,6 +729,17 @@ def _cross_self_match(deA: np.ndarray, ptsA: np.ndarray,
             ib.append(t0)
             rt.append(d0 / max(d1, 1e-6))
     return np.asarray(ia, int), np.asarray(ib, int), np.asarray(rt, np.float32)
+
+
+def _unscale_matrix(M: np.ndarray, k: float) -> np.ndarray:
+    """把升采样坐标系下的变换折回原坐标（k=1/放大倍数，均匀缩放）：
+    单应 = diag(k,k,1)·M·diag(1/k,1/k,1)；仿射线性部不变（S=sI 与任意
+    线性部可交换）、平移分量 ×k。"""
+    if M.shape == (3, 3):
+        return np.diag([k, k, 1.0]) @ M @ np.diag([1.0 / k, 1.0 / k, 1.0])
+    out = M.astype(np.float64).copy()
+    out[:, 2] *= k
+    return out
 
 
 def _fold_mirror(M: np.ndarray, p2: np.ndarray, variant: str, W: int, H: int):
@@ -975,6 +1021,22 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
         except ImportError:
             use_cuda = False
     print(f"[设备] KNN 匹配: {'CUDA(torch cdist+topk, 精确 KNN)' if use_cuda else 'CPU(FLANN KD-tree)'}")
+    H0, W0 = bgr.shape[:2]
+    # 小图 2× 升采样（T26）：低分辨率图（<0.4MP，与 T25 证据下限同档边界）
+    # 的小结构关键点不足——图片5 黄对（30×119px 窄条）孤立可匹配仅 10 内点、
+    # 全局 <0.80 档 8 个；2× 后各对关键点 3-5×（85→431）。检测/验证全程在
+    # 升采样坐标系进行，记录与可视化前统一折回原坐标（见 _unscale_matrix）。
+    # ≥0.4MP 不变——既有基线资产全部在此之上，零回归。
+    up = 2 if H0 * W0 < 400_000 else 1
+    bgr0 = bgr.copy() if up > 1 else bgr
+    if up > 1:
+        bgr = cv2.resize(bgr, (W0 * up, H0 * up), interpolation=cv2.INTER_CUBIC)
+        if alpha is not None:
+            alpha = cv2.resize(alpha, (W0 * up, H0 * up),
+                               interpolation=cv2.INTER_NEAREST)
+        if mask is not None:
+            mask = cv2.resize(mask.astype(np.uint8), (W0 * up, H0 * up),
+                              interpolation=cv2.INTER_NEAREST)
     H, W = bgr.shape[:2]
     outdir.mkdir(parents=True, exist_ok=True)
     keep = exclusion_mask(bgr, alpha) if mask is None else mask.astype(bool)
@@ -1055,9 +1117,11 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
             return False
         na, nb = c['channel'].split('->')
         ncc = rank_ncc = None
+        _mpx = 120 if up > 1 else None
         if verify:
             ncc, rank_ncc = structure_correlations(
-                chan_img[na], chan_img[nb], c['M'], polyB, exclude=(keep == 0))
+                chan_img[na], chan_img[nb], c['M'], polyB, exclude=(keep == 0),
+                min_px=_mpx)
         # 双闸：Pearson≥0.8（线性亮度/对比度差免疫）；Spearman≥0.85 且
         # Pearson≥0.5（任意单调色调差免疫，Pearson 下限防纯秩巧合）
         verified = ((ncc is not None and ncc >= ncc_thr)
@@ -1076,7 +1140,8 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
                     if (cn, cm) == (na, nb):
                         continue
                     ncc2, rank2 = structure_correlations(
-                        chan_img[cn], chan_img[cm], c['M'], polyB, exclude=(keep == 0))
+                        chan_img[cn], chan_img[cm], c['M'], polyB, exclude=(keep == 0),
+                        min_px=_mpx)
                     if (ncc2 is None):
                         continue
                     better = ((ncc is None)
@@ -1102,6 +1167,15 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
         else:
             grown = False
         frac = poly_area(polyB) / (W * H)
+        # T26：记录/可视化前折回原坐标（frac/内点数与坐标系无关）
+        if up > 1:
+            _k = 1.0 / up
+            Mout = _unscale_matrix(np.asarray(c['M']), _k)
+            polyA_out, polyB_out = polyA * _k, polyB * _k
+            p1_out, p2_out = c['p1'] * _k, c['p2'] * _k
+        else:
+            Mout, polyA_out, polyB_out = c['M'], polyA, polyB
+            p1_out, p2_out = c['p1'], c['p2']
         print(f"[簇{cid}] {c['channel']}/{c['variant']} 模型={c['model']} "
               f"内点={c['inliers']} ratio≤{c['ratio_thr']:.2f} "
               f"重复区={frac * 100:.1f}%图幅 "
@@ -1111,10 +1185,10 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
         if keep_unverified or verified:
             results.append(dict(
                 cluster=cid, channel=c['channel'], variant=c['variant'], model=c['model'],
-                matrix=np.asarray(c['M']).tolist(), inliers=c['inliers'],
+                matrix=np.asarray(Mout).tolist(), inliers=c['inliers'],
                 ratio_threshold=c['ratio_thr'],
-                dup_polygon_in_image=[[float(v) for v in p] for p in polyB],
-                dup_polygon_mapped_back=[[float(v) for v in p] for p in polyA],
+                dup_polygon_in_image=[[float(v) for v in p] for p in polyB_out],
+                dup_polygon_mapped_back=[[float(v) for v in p] for p in polyA_out],
                 dup_area_frac_of_image=round(frac, 4),
                 region_grown=bool(grown),
                 structure_ncc=None if ncc is None else round(ncc, 4),
@@ -1124,19 +1198,19 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
             _step = max(1, c['inliers'] // 300)
             results[-1]['matches_sample'] = [
                 [float(a[0]), float(a[1]), float(b[0]), float(b[1])]
-                for a, b in zip(c['p1'][::_step], c['p2'][::_step])][:300]
+                for a, b in zip(p1_out[::_step], p2_out[::_step])][:300]
 
         if make_views and verified:
-            vis = bgr.copy()
-            vis = draw_matches(vis, c['p1'], c['p2'], (0, 0), (0, 0))
+            vis = bgr0.copy()
+            vis = draw_matches(vis, p1_out, p2_out, (0, 0), (0, 0))
             put_label(vis, f"cluster{cid}  {c['channel']}/{c['variant']}  "
                            f"inliers={c['inliers']}"
                            + (f"  NCC={ncc:.3f}" if ncc is not None else ""), (10, 26))
             imwrite_cn(outdir / f"整图连线_簇{cid}.png", vis)
 
-            reg = bgr.copy()
-            reg = draw_poly_filled(reg, polyA, (0, 0), (255, 0, 0), 0.18)
-            reg = draw_poly_filled(reg, polyB, (0, 0), (0, 0, 255), 0.22)
+            reg = bgr0.copy()
+            reg = draw_poly_filled(reg, polyA_out, (0, 0), (255, 0, 0), 0.18)
+            reg = draw_poly_filled(reg, polyB_out, (0, 0), (0, 0, 255), 0.22)
             put_label(reg, f"dup region #{cid}  {frac * 100:.1f}% of image", (10, 26))
             imwrite_cn(outdir / f"整图重复区域_簇{cid}.png", reg)
         return verified
@@ -1173,13 +1247,13 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
             verify_and_record(next_id, sc, keep_unverified=False)
             next_id += 1
 
-    cross = render_cross_overview(bgr, results, outdir) if make_views else []
+    cross = render_cross_overview(bgr0, results, outdir) if make_views else []
     for g in cross:
         print(f"[交叉] 区域组: 簇{g['clusters']} 共享 {g['n_regions']} 个区域 "
               f"bbox={g['bbox']}")
 
     report = dict(source=str(image_path), mode='whole-image self-match (no segmentation)',
-                  image_size=[W, H],
+                  image_size=[W0, H0],
                   exclusion='canvas background(white/black) + transparent(alpha) + text/small-mark blocks',
                   kept_px_frac=round(float(keep.mean()), 4),
                   channels=[n for n, _ in chans],
