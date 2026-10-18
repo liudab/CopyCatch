@@ -589,7 +589,101 @@ config_snapshot 原样写入 results.json**（复现性）。MatchResult 永远�
 
 ---
 
-## 10. 已知环境约束（实现期注意）
+## 10. 性能与并行 as-built（2026-09-29，T29）
+
+**GPU 铁律（事故换来的）**：torch CUDA 只允许主引擎进程持有——此前
+`detect_whole` 把 `use_cuda` 随载荷传进 ProcessPoolExecutor 的 7 个子进程，
+每个子进程各自 `import torch` + 建 CUDA 上下文 + 并发跑 40k×40k 分块
+cdist（每块 ~640MB），多进程时间片互相践踏 + 显存峰值打爆，直接把 WDDM
+驱动拖崩（重启级故障）。现架构：**池子负载一律 CPU**；主进程 GPU 调用经
+`sd._GPU_LOCK` 串行 + `mem_get_info` 自适应分块步长 + 异常粘性回退 CPU
+（同一次运行内设备一致，保确定性、绝不向调用方抛 CUDA 异常）。
+
+分层并行（全部保持逐位确定性：无 RNG 计算才进线程池；RANSAC 只在
+主线程串行或带逐作业种子复位的进程池内核里；保序聚合）：
+
+| 层 | 机制 | 说明 |
+|---|---|---|
+| 抽图/掩膜/取证/门控 | 线程池（`cc_perf.map_lim`，[perf] threads，auto=min(8,cpu/2)） | cv2/numpy 释放 GIL、逐记录独立 |
+| 图内 SIFT 9 连发 | 线程池（3 通道 × 3 变体） | 检测无 RNG，结果与串行逐位一致 |
+| 图内 KNN+RANSAC | **双路径**：GPU=主进程 KNN（cdist+topk，载荷瘦身为匹配三元组）→ 池跑 `_ransac_kernel`；CPU=整段 `_match_kernel` 进池（KNN 是内存带宽型，单进程跑不满，等价旧形态） | 逐作业种子复位，与旧版逐位等价 |
+| 图间终验 | 每对独立线程编排 + **per-image SIFT 缓存**（`cc_features.PairFeatureCache`，键=媒体路径 × 通道 × 变体 × 升采样，惰性检测、字节预算 LRU）+ 主进程 GPU KNN + 重启作业进池（`_pair_restart_kernel`） | 旧版每对终验重检测 B 侧 9 次（restarts×变体）+ KNN 3 次——拆出 `pair_detect`/`pair_matches` 后每图只做一次 |
+| 库建库/检索 | 建库计算趟逐图并行（写入串行保 id/分片/sqlite 顺序）；检索候选分块并行、块边界按候选序做闸门与追加 | 与串行输出一致（超闸候选白算即弃，上限一块） |
+| 像素缓存 | `cc_perf.PixelCache`（[perf] pixel_cache_mb，LRU） | 同一媒体 PNG 在掩膜/特征/图内/图间/库验证被反复解码（32MP 一次 ~1s），detect_whole 增 `preloaded` 参数直取 |
+
+簇内复验并行（图内九通道组合、图间九通道 + 模糊阶梯 σ）为"并行计算、
+按原顺序串行择优"——择优依赖随更新演进的分数，必须保序，语义与串行
+版逐位一致。
+
+**[perf] 配置节**（阈值外置同 §7）：workers（RANSAC 池，auto=min(12,cpu/2)）、
+threads（auto=min(8,cpu/2)）、device（auto/cpu/cuda，CLI --device 优先）、
+pixel_cache_mb=2048、feat_cache_mb=4096；config_snapshot 照录。
+
+**基准（18 图子集，含 2×30MP；RTX 4080S / 28 核）**：旧代码 cross 阶段
+1 小时未完成（30MP 对每对 6-20 分钟，全量预估小时级）；改造后 GPU 全程
+**9 分 39 秒**（intra 5.1 分钟 / cross 4 分钟），纯 CPU 全程 29 分钟
+（cross 最后一对 30MP×30MP 独占 ~15-20 分钟——cross 的 KNN 始终在主进程，
+无 GPU 机器上此为已知短板，可选升级是把大对的 KNN 也派发进池）。
+
+**T31 磁盘特征缓存 + 大对 KNN 池化（2026-10-08，"1+2"）**：
+①`cc_diskcache.py`——内容寻址 npz 缓存（键 = 媒体文件字节 sha256 ×
+kind × 参数摘要[含 cv2/numpy 版本与 CACHE_VER]），fkey 由引擎在 PNG
+编码时顺手计算（cv2 编码确定性 → 重跑媒体副本逐字节相同 → 跨会话
+命中；文件字节天然携带 alpha）。接入三处：mask 趟（keep+ratios+low_info）、
+detect_whole 的 9 连发 SIFT（sift9）、PairFeatureCache 通道层（pairch，
+ns 含 up）；库导入把 fkey 落进 source.json，检索侧查询/候选都接缓存。
+语义红线：只缓存"同输入必同输出"的确定性产物，阈值判定/RANSAC/NCC
+验证永不缓存。[perf] 新键：feat_disk_cache/disk_cache_mb=8192/cache_dir
+（默认 ~/.copycatch/featcache）。实测：单张 32MP 调参重跑 25.8s→**14.5s**
+（md5 与冷跑逐位一致）；库查询热跑 1.5s；同批全量重跑 4m06s→3m19s
+（磁盘层只补"每图每通道首次检测"，跑内去重 T29 已做）。
+②图间大对 KNN 池化：|A|·|B| ≥ 4e8 且无 GPU 时，每变体一个池作业
+（`_pair_match_kernel`，多 worker 并行吃内存带宽——**一个作业装全部
+变体会退化成单 worker 串行，实测踩过**）；`_pool_submit` 加 force 参数
+（单作业也进池）。30MP×30MP 纯 CPU 大对：KNN 主进程串行 20min+ 未完
+→ 池化后整对 similar_pair_multi **~10min**。GPU 路径不受影响（KNN 在
+主进程 GPU）。
+
+**T32 验证流程并行化（2026-10-09）**：detect_whole 验证段两阶段——阶段一
+按簇并行（NCC/多通道复验/区域增长/渲染全程无 RNG、簇间互不依赖，结果与
+串行逐位一致；双向 grow_region 也并行）；阶段二"拒绝簇分裂复验"是验证
+流程唯一消耗主线程 RNG 的环节（其 RANSAC 无种子复位、依赖此前消耗序），
+串行按簇序执行保 RNG 序列与旧版一致。记录改为返回值按簇序聚合（分裂
+子簇集中排在主簇后，与旧版逐簇交错不同但内容一致——报告排序变化）。
+取证阶段与图内/图间检测重叠执行（后台线程，全程无 RNG、证据文件互不相
+交）。**实测（32MP 单图，GPU，对照实验）**：热跑 16.1s→**12.0s**（25%，
+threads=1/8 同机对照）；全量 18 图与 T31 持平（批量瓶颈在 cross 池/
+RANSAC）；260 条排序后与 T31 逐条一致，selftest 12、hardtest 3+压力、
+两跑 md5 一致。经验：T30 裁剪后单次 correlation 只剩毫秒级，验证并行
+的收益来自簇级聚合而非单次调用——线程数=1 的对照证明此段仍值 4s。
+
+**T30 单图延迟二轮（2026-09-29，"识别一张图要很久"）**：无争抢剖析推翻
+两个假设——掩膜仅 2.8s、RANSAC 池仅 1.9s（此前 16s/101s 是并发争抢假象），
+单张 32MP 的真大头是**验证阶段 ~55s（每簇每通道组合一次全帧 32MP
+warp+σ1 模糊+拉普拉斯）**与**互匹的 Python 逐行循环 ~14s**。修复：
+①`structure_correlations`/`grow_region` 邻域裁剪——warp/模糊/拉普拉斯只算
+多边形 bbox+16px 边距（掩膜先取整再减整数偏移，防 round(a-b) 的 .5 翻转；
+裁剪栅格扫描序与全帧保序，掩膜/分位数/相关逐位等价，唯一差异是 warp
+平移复合的插值 ulp，实测 ncc 第 4 位小数 1ulp、260 条中 1 条 rejected↔
+candidate 边界翻转）；②`_cross_self_match` 向量化（cumsum 计位取过滤后
+前 topk 候选 + 互惠矩阵；两陷阱：距离比较先升 f64 对齐逐行 float() 语义、
+输出按 (行,候选位) lexsort 复原逐行序——RANSAC 对点序敏感；实数据 16
+组逐位一致）；③detect_whole 加 progress 回调（GUI 单图长跑无反馈的观感
+问题）。SIFT 线程结论：thr8×cv28 内部并行已最优（11.3s，cv1 反而 23s），
+无需再调。**实测：单张 32MP（intra+forensic）90s→37s（两跑 md5 一致，
+19 簇基线保持）；全量 18 图 GPU 9m39s→4m06s，260 条结果与 T29 等价
+（verified 64 不变）。**跨设备（cpu↔cuda）边缘簇
+可有 ±5 条漂移（KNN 数值序不同，历来接受）；同设备两跑 matches md5 一致。
+
+**基线核对（2026-09-29 T29 重跑）**：图片1=19、图片2=13、图片3=1 与
+git HEAD 逐位一致（图片2 的"12"是阶段 3 旧记录，T25-T28 落地后 HEAD
+即 13；新旧代码对该图 23 条 intra 记录全等）。跨设备（cpu↔cuda）边缘簇
+可有 ±5 条漂移（KNN 数值归约序不同，历来接受）；同设备两跑 matches
+md5 一致（GPU 路径实测 260 条两次 md5 全等）。
+
+---
+
+## 11. 已知环境约束（实现期注意）
 
 - torch 升级/重装前必须先退出 GUI（spawn 中的引擎进程会锁文件）。
 - lightglue 只能本地 tarball 安装；torch hub 缓存文件名规则特殊
@@ -597,3 +691,7 @@ config_snapshot 原样写入 results.json**（复现性）。MatchResult 永远�
 - cv2 5.0：`estimateAffinePartial2D` 不支持 USAC_MAGSAC（T4）；`putText`
   描边与填充必须同 thickness（T5）。
 - GitHub 访问不稳，依赖优先本地缓存。
+- Windows spawn：任何会被进程池 worker 导入的脚本必须有
+  `if __name__ == "__main__":` 守卫（缺守卫时 worker 重复执行主脚本，
+  32MP 载荷 ×12 worker 直接内存打爆——2026-09-29 实测连累并发中的
+  基准进程 OOM）。

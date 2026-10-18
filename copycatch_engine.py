@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sys
+import threading
 import zipfile
 from pathlib import Path
 
@@ -40,6 +41,8 @@ import selfdup_detect as sd  # noqa: E402  算法主库（复用全部验证管�
 import cc_model as ccm       # noqa: E402  统一数据模型（results schema v2）
 import cc_config as ccc      # noqa: E402  配置外置（阈值全部离开代码）
 import cc_features as ccf    # noqa: E402  分层特征（两模式共享实现）
+import cc_perf as ccp        # noqa: E402  性能基础设施（缓存/线程/设备）
+import cc_diskcache as ccd   # noqa: E402  磁盘特征缓存（调参重跑秒级）
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif",
             ".tiff", ".jfif"}
@@ -54,7 +57,7 @@ def emit(stage: str, progress: float, message: str = ""):
 # ---------------------------------------------------------------- 文件枚举与抽图
 
 def _imread_any(path: Path) -> np.ndarray | None:
-    return sd._imread_with_alpha(path)[0]
+    return ccp.pixels(path)[0]
 
 
 def extract_images(src: Path, outdir: Path) -> list[dict]:
@@ -85,10 +88,14 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
         else:
             return None
         md5 = hashlib.sha256(img.tobytes()).hexdigest()
+        # 磁盘特征缓存键：编码后文件字节的 sha（cv2 PNG 编码确定性 →
+        # 重跑媒体副本逐字节相同 → 跨会话命中；字节天然携带 alpha）
+        fkey = hashlib.sha256(buf.tobytes()).hexdigest()
         return dict(id=len(records), name=name, src_file=str(src),
                     src_kind=kind, origin=origin, path=str(png_path),
                     locator=locator or ccm.make_locator(str(src), kind),
-                    width=int(w), height=int(h), md5=md5, size=len(img.tobytes()))
+                    width=int(w), height=int(h), md5=md5, fkey=fkey,
+                    size=len(img.tobytes()))
 
     def decode(data: bytes):
         """统一走 IMREAD_UNCHANGED 保 alpha，与直读路径等价。"""
@@ -400,26 +407,65 @@ def _hamming(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
 
 
-def _mask_pass(records: list[dict], cfg: dict) -> dict[int, dict]:
+_RATIO_KEYS = ("natural_ratio", "content_ratio", "overlay_ratio",
+               "flat_ratio", "strong_px")
+
+
+def _mask_pass(records: list[dict], cfg: dict,
+               threads: int = 1, disk=None, ns: str = "") -> dict[int, dict]:
     """掩膜预处理趟（阶段 3）：逐图扩展自然掩膜，比率与 low_info 写回
     记录（→资产报告/统计），keep 掩膜打包缓存（packbits，30MP≈4MB）
-    供 intra（detect_whole 注入）与 simil（关键点过滤+NCC exclude）复用。"""
-    store: dict[int, dict] = {}
-    for i, r in enumerate(records):
-        img, alpha = sd._imread_with_alpha(Path(r["path"]))
+    供 intra（detect_whole 注入）与 simil（关键点过滤+NCC exclude）复用。
+    线程并行：natural_mask 全程 cv2/numpy 重载（释放 GIL），逐记录独立
+    （无 RNG），结果与串行逐位一致。
+    磁盘层（T31）：掩膜是"同输入×同[mask]参数必同输出"的确定性产物，
+    以 (fkey=媒体文件字节 sha, 参数摘要) 为键缓存——调参重跑（改 NCC
+    阈值/最小内点不触碰掩膜）直接命中，免去 32MP 图 ~3s/张。"""
+    def _one(r: dict):
+        img, alpha = ccp.pixels(Path(r["path"]))
         if img is None:
-            continue
+            return None
+        fkey = r.get("fkey")
+        if disk is not None and ns and fkey:
+            d = disk.load(fkey, "mask", ns)
+            if d is not None:
+                h, w = int(d["shape"][0]), int(d["shape"][1])
+                keep = np.unpackbits(d["keepbits"]).astype(bool)[:h * w] \
+                    .reshape(h, w)
+                ratios = {k: (int(v) if k == "strong_px" else float(v))
+                          for k, v in zip(_RATIO_KEYS, d["ratios"])}
+                mi = dict(keep=keep, low_info=bool(d["low_info"]),
+                          ratios=ratios)
+                _apply_mask(r, mi)
+                return _pack_entry(mi)
         mi = ccf.natural_mask(img, alpha, cfg)
+        if disk is not None and ns and fkey:
+            disk.save(fkey, "mask", ns,
+                      keepbits=np.packbits(mi["keep"], axis=None),
+                      shape=np.int32(mi["keep"].shape),
+                      low_info=np.bool_(mi["low_info"]),
+                      ratios=np.float64([mi["ratios"][k] for k in _RATIO_KEYS]))
+        _apply_mask(r, mi)
+        return _pack_entry(mi)
+
+    def _apply_mask(r: dict, mi: dict) -> None:
         r["natural_ratio"] = mi["ratios"]["natural_ratio"]
         r["content_ratio"] = mi["ratios"]["content_ratio"]
         r["overlay_ratio"] = mi["ratios"]["overlay_ratio"]
         r["low_info"] = mi["low_info"]
-        store[r["id"]] = dict(
+        if mi["low_info"]:
+            emit("info", 0, f"低信息图（图表/文本类为主，仅哈希/全局层）: {r['name']}")
+
+    def _pack_entry(mi: dict) -> dict:
+        return dict(
             low_info=mi["low_info"],
             packed=np.packbits(mi["keep"], axis=None),
             shape=mi["keep"].shape)
-        if mi["low_info"]:
-            emit("info", 0, f"低信息图（图表/文本类为主，仅哈希/全局层）: {r['name']}")
+
+    store: dict[int, dict] = {}
+    for r, e in zip(records, ccp.map_lim(_one, records, threads)):
+        if e is not None:
+            store[r["id"]] = e
     return store
 
 
@@ -430,25 +476,27 @@ def _unpack_mask(entry: dict) -> np.ndarray:
 
 
 def _feature_cache(records: list[dict], cfg: dict,
-                   mask_store: dict[int, dict] | None = None) -> dict[int, tuple]:
-    """每图一次：best_channel + 扩展掩膜前置门（cc_features 统一实现），
-    供相似比对复用。feats[id] = (ch, mask_u8)——mask_u8 同时用于
-    sd.sift_match 关键点过滤与 NCC exclude。"""
-    cache = {}
-    for r in records:
+                   mask_store: dict[int, dict] | None = None,
+                   pair_cache=None, threads: int = 1) -> dict[int, tuple]:
+    """每图一次：best_channel + 扩展掩膜前置门（cc_features.pair_gate
+    统一实现），供相似比对复用。feats[id] = (ch, mask_u8)——mask_u8 同时
+    用于 sd.sift_match 关键点过滤与 NCC exclude；pair_cache 提供时门控
+    关键点计数走 per-image 缓存（顺带预热 best 通道特征，后续终验直接命中）。"""
+    def _one(r: dict):
         mi = None
         if mask_store and r["id"] in mask_store:
             e = mask_store[r["id"]]
             mi = dict(low_info=e["low_info"], keep=_unpack_mask(e))
-        img, alpha = sd._imread_with_alpha(Path(r["path"]))
+        img, alpha = ccp.pixels(Path(r["path"]))
         if img is None:
-            continue
+            return None
         if mi is None:
             mi = ccf.natural_mask(img, alpha, cfg)   # 回退分支同样带 alpha（T28c）
-        feat = ccf.local_for_pair(img, cfg, mi)
-        if feat is None:
-            continue
-        cache[r["id"]] = feat
+        return ccf.pair_gate(img, cfg, mi, pair_cache, r["path"])
+    cache = {}
+    for r, feat in zip(records, ccp.map_lim(_one, records, threads)):
+        if feat is not None:
+            cache[r["id"]] = feat
     return cache
 
 
@@ -467,13 +515,20 @@ def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
                        ncc_thr: float = 0.8, rank_offset: float = 0.05,
                        imgA: np.ndarray | None = None,
                        imgB: np.ndarray | None = None,
-                       max_clusters: int = 6) -> list[dict]:
+                       max_clusters: int = 6, pairfeats=None,
+                       use_cuda: bool = False, runner=None,
+                       threads: int = 1) -> list[dict]:
     """两图相似终验（多簇版，T28）：sd.pair_clusters 迭代抽簇，每簇独立
     过 Pearson/Spearman 双闸 + 多通道复验 + 区域增长，坐标折回原图。
     图间的局部重复（子区复用）自此与图内同等可见——单簇版会把唯一一次
     RANSAC 锁在高自相似点云的错误全局共识上（T16），真子区匹配被吸收。
     feats 元组 = (ch, mask_u8)；imgA/imgB（可选 BGR）供失败簇的 B/G/R
     九通道复验；双侧均 <0.4MP 的小图对先 2× 升采样（T26 同法）。
+    性能参数（2026-09-29）：pairfeats=(bundleA, bundleB)——cc_features
+    PairFeatureCache 的 per-image 特征束（通道惰性检测），提供时
+    pair_clusters 跳过现场检测（结果逐位一致）；use_cuda——精确 KNN 设备
+    （仅主进程）；runner——重启作业调度器（进程池）；threads——簇内
+    复验（九通道/模糊阶梯）的并行度。
     返回载荷列表（按内点数降序，verified 与 rejected 都在——调用方决定
     取舍：verified 全收，rejected 每对只保留最优一条作近失证据）。"""
     chA0, maskA0 = fa
@@ -512,8 +567,12 @@ def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
         chansB = {"gray": grayB, "B": imgB[:, :, 0],
                   "G": imgB[:, :, 1], "R": imgB[:, :, 2]}
         for cn in ("gray", "B", "G", "R"):
+            fA = pairfeats[0].channel(cn) if pairfeats is not None else None
+            fB = pairfeats[1].channel(cn) if pairfeats is not None else None
             found = sd.pair_clusters(chansA[cn], chansB[cn], min_inliers,
-                                     maskA, maskB, max_clusters=max_clusters)
+                                     maskA, maskB, max_clusters=max_clusters,
+                                     featsA=fA, featsB=fB, use_cuda=use_cuda,
+                                     runner=runner)
             for c in found:
                 c["channel"] = f"{cn}->{cn}"
             clusters.extend(found)
@@ -537,7 +596,8 @@ def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
                 break
     else:
         clusters = sd.pair_clusters(chA, chB, min_inliers, maskA, maskB,
-                                    max_clusters=max_clusters)
+                                    max_clusters=max_clusters,
+                                    use_cuda=use_cuda, runner=runner)
     # 跨组合去重：同一真簇会在多个通道组合里被重复发现（gray 与 B 等）。
     # 按内点数降序，保留与已选簇（同变体）双侧内点包围盒 IoU 均 <0.3 者。
     clusters.sort(key=lambda c: -c["inliers"])
@@ -574,19 +634,23 @@ def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
         level, _ = ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)
         if level != ccm.VERIFIED and imgA is not None and imgB is not None \
                 and imgA.ndim == 3 and imgB.ndim == 3:
-            for cn in "BGR":
-                for cm in "BGR":
-                    ncc2, rank2 = sd.structure_correlations(
-                        imgA[:, :, "BGR".index(cn)],
-                        imgB[:, :, "BGR".index(cm)],
-                        c["M"], polyB, exclude=forbid, min_px=_mpx)
-                    if ncc2 is None:
-                        continue
-                    if ((ncc is None)
-                            or (ncc2 > ncc + 0.02)
-                            or (rank2 is not None and rank is not None
-                                and rank2 > rank + 0.02)):
-                        ncc, rank = ncc2, rank2
+            # 九通道复验并行计算、按原顺序串行择优（better 判定依赖随更新
+            # 演进的 ncc/rank，必须保序）——语义与串行版逐位一致
+            combos = [(cn, cm) for cn in "BGR" for cm in "BGR"]
+            combo_res = ccp.map_lim(
+                lambda cc: sd.structure_correlations(
+                    imgA[:, :, "BGR".index(cc[0])],
+                    imgB[:, :, "BGR".index(cc[1])],
+                    c["M"], polyB, exclude=forbid, min_px=_mpx),
+                combos, threads)
+            for (cn, cm), (ncc2, rank2) in zip(combos, combo_res):
+                if ncc2 is None:
+                    continue
+                if ((ncc is None)
+                        or (ncc2 > ncc + 0.02)
+                        or (rank2 is not None and rank is not None
+                            and rank2 > rank + 0.02)):
+                    ncc, rank = ncc2, rank2
             level, _ = ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)
         # 降质副本模糊复验（T28d）：高倍缩小/重压缩的同视野副本在原生分辨
         # 率上 NCC 崩塌（图片2 框内子区 8-16× 缩放渲染实测 0.33，σ16 匹配
@@ -596,11 +660,13 @@ def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
         # 像素级 verified。
         blur_ncc = None
         if level != ccm.VERIFIED and ncc is not None and ncc >= 0.15:
-            for sigma in (4.0, 8.0, 16.0):
+            def _blur(sigma):
                 bA = cv2.GaussianBlur(chA, (0, 0), sigma)
                 bB = cv2.GaussianBlur(chB, (0, 0), sigma)
-                n2, r2 = sd.structure_correlations(
+                return sd.structure_correlations(
                     bA, bB, c["M"], polyB, exclude=forbid, min_px=_mpx)
+            blur_rank = None
+            for n2, r2 in ccp.map_lim(_blur, (4.0, 8.0, 16.0), threads):
                 if n2 is not None and (blur_ncc is None or n2 > blur_ncc):
                     blur_ncc, blur_rank = n2, r2
             if blur_ncc is not None and blur_ncc > (ncc or -1):
@@ -610,8 +676,11 @@ def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
                     level = ccm.CANDIDATE   # 模糊通道封顶：不给像素级结论
         grown = None
         if level == ccm.VERIFIED:
-            polyB_g = sd.grow_region(chA, chB, c["M"], polyB)
-            polyA_g = sd.grow_region(chB, chA, Minv, polyA)
+            # 双向区域增长互相独立（无 RNG），并行计算
+            polyB_g, polyA_g = ccp.map_lim(
+                lambda t: sd.grow_region(t[0], t[1], t[2], t[3]),
+                [(chA, chB, c["M"], polyB), (chB, chA, Minv, polyA)],
+                min(2, threads))
             grown = polyB_g is not None or polyA_g is not None
             if polyB_g is not None:
                 polyB = polyB_g
@@ -680,10 +749,15 @@ def candidate_pairs(records: list[dict], feats: dict, cfg: dict):
     return exact_pairs, pairs, by_id
 
 
-def detect_similar(records: list[dict], feats: dict, cfg: dict) -> list[dict]:
+def detect_similar(records: list[dict], feats: dict, cfg: dict,
+                   pair_cache=None, use_cuda: bool = False, runner=None,
+                   threads: int = 1) -> list[dict]:
     """文件内两两 + 跨文件两两：candidate_pairs（exact + 暴力两层）→
     similar_pair_multi 终验（多簇：局部重复每簇一条）。输出统一 MatchResult(kind=cross)：exact 身份 /
-    verified / 几何近失 rejected。阈值全部来自 cfg。"""
+    verified / 几何近失 rejected。阈值全部来自 cfg。
+    性能形态（2026-09-29）：verify 对并行编排（每对独立、无共享可变状态；
+    像素/特征缓存线程安全，GPU KNN 在锁内串行，RANSAC 重启进进程池
+    逐作业种子复位）——聚合按对序保序，结果与串行逐位一致。"""
     v = cfg["verify"]
     out = []
     exact_pairs, verify_pairs, by_id = candidate_pairs(records, feats, cfg)
@@ -693,15 +767,32 @@ def detect_similar(records: list[dict], feats: dict, cfg: dict) -> list[dict]:
             "cross", ccm.make_side(a), ccm.make_side(b),
             ra["width"], ra["height"], rb["width"], rb["height"],
             same_file=same_file, result_id=f"s{len(out)}"))
-    for a, b, same_file in verify_pairs:
+
+    done = [0]
+    lock = threading.Lock()
+    n_pairs = len(verify_pairs)
+
+    def _one(pair):
+        a, b, same_file = pair
         ra, rb = by_id[a], by_id[b]
-        imgA = sd._imread_with_alpha(Path(ra["path"]))[0]
-        imgB = sd._imread_with_alpha(Path(rb["path"]))[0]
+        imgA = ccp.pixels(Path(ra["path"]))[0]
+        imgB = ccp.pixels(Path(rb["path"]))[0]
+        pfa = pfb = None
+        if pair_cache is not None and imgA is not None and imgB is not None:
+            # 与 similar_pair_multi 同法的升采样判据（双侧均 <0.4MP）
+            up = 2 if (ra["width"] * ra["height"] < 400_000
+                       and rb["width"] * rb["height"] < 400_000) else 1
+            pfa = pair_cache.bundle(ra["path"], imgA, feats[a][1], up,
+                                    fkey=ra.get("fkey"))
+            pfb = pair_cache.bundle(rb["path"], imgB, feats[b][1], up,
+                                    fkey=rb.get("fkey"))
         payloads = similar_pair_multi(
             feats[a], feats[b], v["min_inliers"], v["ncc_thr"], v["rank_offset"],
             imgA=imgA if imgA is not None else None,
-            imgB=imgB if imgB is not None else None)
-        del imgA, imgB
+            imgB=imgB if imgB is not None else None,
+            pairfeats=(pfa, pfb) if pfa is not None and pfb is not None else None,
+            use_cuda=use_cuda, runner=runner, threads=threads)
+        made_list = []
         rej_taken = False
         for res in payloads:
             made = ccm.make_match(
@@ -712,12 +803,23 @@ def detect_similar(records: list[dict], feats: dict, cfg: dict) -> list[dict]:
                 overlap_frac_a=res["overlap_a"], overlap_frac_b=res["overlap_b"],
                 region_grown=res["region_grown"],
                 matches_sample=res["matches_sample"], same_file=same_file,
-                result_id=f"s{len(out)}",
                 ncc_thr=v["ncc_thr"], rank_offset=v["rank_offset"])
             if made["verdict"]["level"] not in (ccm.VERIFIED, ccm.CANDIDATE):
                 if rej_taken:
                     continue        # 每对只保留最优一条近失证据，防淹没
                 rej_taken = True
+            made_list.append(made)
+        # result_id 在聚合阶段按序补号（线程内 len(out) 有竞态，不可用）
+        with lock:
+            done[0] += 1
+            emit("stage", 0.62 + 0.23 * done[0] / max(n_pairs, 1),
+                 f"图间终验 {done[0]}/{n_pairs}")
+        return made_list
+
+    # 保序聚合：result_id/输出顺序与串行版一致
+    for made_list in ccp.map_lim(_one, verify_pairs, threads):
+        for made in made_list:
+            made["result_id"] = f"s{len(out)}"
             out.append(made)
     return out
 
@@ -774,6 +876,27 @@ def main():
         cfg["verify"]["min_inliers"] = args.min_inliers
     v = cfg["verify"]
 
+    # 性能装配（[perf] 节，2026-09-29）：GPU 单持有者（主进程）+ 预热、
+    # 像素/特征缓存、线程与进程池规模。CLI --device 优先于 perf.device。
+    perf = cfg["perf"]
+    threads = perf["threads"] or ccp.auto_threads()
+    ccp.configure(pixel_cache_mb=perf["pixel_cache_mb"])
+    use_cuda = ccp.use_cuda(args.device)
+    if use_cuda:
+        emit("stage", 0.01, "GPU 初始化（CUDA 上下文一次性预热）…")
+        ccp.warmup(args.device)
+        emit("stage", 0.01, f"并行装配：线程 {threads}，GPU KNN 开（主进程单持有）")
+    else:
+        emit("stage", 0.01, f"并行装配：线程 {threads}，RANSAC 进程池 {sd._POOL_WORKERS}")
+    sd.set_parallel(sift_threads=threads, verify_threads=threads,
+                    pool_workers=perf["workers"])
+    disk = ccd.DiskFeatCache.open_default(
+        perf["feat_disk_cache"], perf["disk_cache_mb"], perf["cache_dir"])
+    feat_ns = ccf.cache_ns(cfg)
+    pair_cache = ccf.PairFeatureCache(int(perf["feat_cache_mb"]) * 1_000_000,
+                                      disk=disk, ns=feat_ns)
+    runner = sd.dispatch_pair_restart
+
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
@@ -784,6 +907,8 @@ def main():
         if not args.db:
             raise SystemExit("特征库操作需要 --db <库目录>")
         from cc_library import Library
+        cfg["perf"]["device"] = args.device   # 库检索 KNN 设备与 CLI 同源
+        ccp.configure(pixel_cache_mb=cfg["perf"]["pixel_cache_mb"])
         lib = Library(Path(args.db), cfg=cfg)
         snap = ccc.snapshot(cfg, args.config) | {"device": args.device}
         if args.db_import or args.index:
@@ -866,10 +991,11 @@ def main():
         srcs = [input_path]
     emit("stage", 0.02, f"待处理源文件 {len(srcs)} 个")
 
-    # 2. 抽图
+    # 2. 抽图（逐文件并行：解码与 PNG 编码均释放 GIL；输出文件互不相交，
+    #    保序聚合 + 有序 emit——进度与 id 分配和串行一致）
     records: list[dict] = []
-    for i, src in enumerate(srcs):
-        recs = extract_images(src, outdir)
+    rec_lists = ccp.map_lim(lambda s: extract_images(s, outdir), srcs, threads)
+    for i, (src, recs) in enumerate(zip(srcs, rec_lists)):
         # 修正 id（extract_images 内部按单文件计数）
         for r in recs:
             r["id"] = len(records)
@@ -891,9 +1017,24 @@ def main():
     mask_store: dict[int, dict] = {}
     if ("intra" in modes or "simil" in modes) and records:
         emit("stage", 0.15, "自然图像掩膜…")
-        mask_store = _mask_pass(records, cfg)
+        mask_store = _mask_pass(records, cfg, threads, disk, feat_ns)
         result["stats"]["low_info"] = sum(
             1 for r in records if r.get("low_info"))
+
+    # 5. 取证（单图标记，结构独立于 MatchResult）——与图内/图间检测
+    #    【重叠执行】（T32c）：forensic 全程无 RNG、只写各图独立的证据
+    #    文件，与检测主流程互不依赖；后台线程跑，主流程结束后聚合。
+    #    （重叠期间不逐图 emit，结束后一次报数——避免与检测进度交错。）
+    forensic_box: list = []
+
+    def _forensic_all():
+        forensic_box.extend(ccp.map_lim(
+            lambda r: forensic_analyze(r, outdir, model_dir), records, threads))
+
+    forensic_thread = None
+    if "forensic" in modes and records:
+        forensic_thread = threading.Thread(target=_forensic_all, daemon=True)
+        forensic_thread.start()
 
     # 3. 图片内重复（whole 全套管线 + 扩展掩膜注入 → 统一 MatchResult；
     #    低信息图跳过局部自匹配——图表/文本类内容无局部特征可验；
@@ -907,11 +1048,18 @@ def main():
             entry = mask_store.get(r["id"])
             mask = _unpack_mask(entry) if entry else None
             try:
-                rep = sd.detect_whole(Path(r["path"]),
-                                      outdir / "intra" / f"img{r['id']}",
-                                      v["min_inliers"], make_views=False,
-                                      device=args.device,
-                                      ncc_thr=v["ncc_thr"], mask=mask)
+                rep = sd.detect_whole(
+                    Path(r["path"]),
+                    outdir / "intra" / f"img{r['id']}",
+                    v["min_inliers"], make_views=False,
+                    device=args.device,
+                    ncc_thr=v["ncc_thr"], mask=mask,
+                    preloaded=ccp.pixels(Path(r["path"])),
+                    progress=lambda f, m: emit(
+                        "stage", 0.15 + 0.45 * (i + f) / len(records),
+                        f"{r['name'][:28]}：{m}"),
+                    disk_cache=disk, cache_ns=feat_ns,
+                    fkey=r.get("fkey"))
                 side = ccm.make_side(r["id"])
                 for p in rep["pairs"]:
                     result["matches"].append(ccm.make_intra_match(
@@ -926,23 +1074,41 @@ def main():
     # 4. 图片间相似（文件内 + 跨文件）——与图内共用同一套阈值与掩膜
     if "simil" in modes and len(records) >= 2:
         emit("stage", 0.62, "提取相似比对特征…")
-        feats = _feature_cache(records, cfg, mask_store)
+        feats = _feature_cache(records, cfg, mask_store, pair_cache, threads)
         n0 = len(result["matches"])
-        result["matches"].extend(detect_similar(records, feats, cfg))
+        result["matches"].extend(detect_similar(
+            records, feats, cfg, pair_cache=pair_cache, use_cuda=use_cuda,
+            runner=runner, threads=threads))
         emit("stage", 0.85,
              f"相似/同源图片对 {len(result['matches']) - n0}")
 
-    # 5. 取证（单图标记，结构独立于 MatchResult）
+    # 5. 取证（单图标记，结构独立于 MatchResult）——与图内/图间检测
+    #    【重叠执行】（T32c）：forensic 全程无 RNG、只写各图独立的证据
+    #    文件，与检测主流程互不依赖；后台线程跑，主流程结束后聚合。
+    #    （重叠期间不逐图 emit，结束后一次报数——避免与检测进度交错。）
+    forensic_box: list = []
+
+    def _forensic_all():
+        forensic_box.extend(ccp.map_lim(
+            lambda r: forensic_analyze(r, outdir, model_dir), records, threads))
+
+    forensic_thread = None
     if "forensic" in modes and records:
-        for i, r in enumerate(records):
-            emit("stage", 0.85 + 0.14 * (i + 1) / len(records),
-                 f"取证分析 {i + 1}/{len(records)}: {r['name']}")
-            fa = forensic_analyze(r, outdir, model_dir)
+        forensic_thread = threading.Thread(target=_forensic_all, daemon=True)
+        forensic_thread.start()
+
+    # 5b. 聚合取证结果（检测主流程结束后 join）
+    if forensic_thread is not None:
+        forensic_thread.join()
+        emit("stage", 0.85, f"取证分析完成 {len(forensic_box)}/{len(records)}")
+        for fa in forensic_box:
             fa["asset_id"] = fa.pop("image_id")
             result["flags"].append(fa)
 
     result["stats"].update(
         ccm.match_stats(result["matches"], result["flags"]))
+    if disk is not None:
+        result["stats"]["feat_disk_cache"] = disk.stats()
     result["stats"]["intra_clusters"] = sum(
         1 for m in result["matches"]
         if m["kind"] == "intra" and m["verdict"]["level"] == ccm.VERIFIED)

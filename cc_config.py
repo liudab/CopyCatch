@@ -75,6 +75,19 @@ DEFAULTS = {
                                  # 轴线/表格线/面板框必轴对齐。旋转图的斜线
                                  # 由基础掩膜"孤立细条"组件规则兜底。
     },
+    "perf": {
+        # 性能与并行（2026-09-29）。GPU 铁律：torch CUDA 只在主引擎进程
+        # 使用（单持有者 + 串行锁 + 显存自适应分块），进程池负载一律 CPU
+        # ——多进程并发 CUDA 曾打爆显存拖崩 WDDM 驱动（重启级故障）。
+        "workers": 0,           # RANSAC 进程池数；0=auto（min(12, cpu/2)）
+        "threads": 0,           # 掩膜/抽图/取证/图间编排线程数；0=auto（min(8, cpu/2)）
+        "device": "auto",       # KNN 设备 auto/cpu/cuda；CLI --device 优先于此
+        "pixel_cache_mb": 2048,  # 像素 LRU（同图多次解码消除）
+        "feat_cache_mb": 4096,   # 图间 SIFT 特征缓存（per-image，替代 per-pair 重复检测）
+        "feat_disk_cache": True,  # 掩膜/SIFT 磁盘缓存（调参重跑秒级；键=媒体文件字节 sha×参数摘要）
+        "disk_cache_mb": 8192,  # 磁盘缓存预算（LRU 淘汰）
+        "cache_dir": "",        # 磁盘缓存目录；空 = ~/.copycatch/featcache
+    },
 }
 
 _FLAT_ALIASES = ("ncc_thr", "min_inliers")   # 快照顶层别名（GUI 兼容）
@@ -141,6 +154,7 @@ def write_template(path) -> Path:
         "candidates": "候选生成（哈希/全局层只产候选，不做结论）",
         "db": "特征库（分片向量检索）",
         "mask": "自然图像掩膜与低信息图判定（中性背景与覆盖物分开计量）",
+        "perf": "性能与并行（GPU 只在主进程使用；0=auto）",
     }
     key_comments = {
         "ncc_thr": "检出筛选门槛：Pearson ≥ 此值、或 rank ≥ 此值+rank_offset 且 Pearson ≥ 0.5",
@@ -156,6 +170,14 @@ def write_template(path) -> Path:
         "low_info_thr": "content_ratio=自然/(自然+覆盖物) 低于此值判低信息图（黑底荧光图不误判）",
         "min_content_px": "内容区绝对像素下限，低于此值同样判低信息",
         "line_min_frac": "规则长直线：长度 ≥ 此比例 × 最大边才排除（坐标轴/表格线/图框）",
+        "workers": "RANSAC 进程池数（0=auto；GPU 永不进池子——多进程 CUDA 会打爆显存）",
+        "threads": "掩膜/抽图/取证/图间编排线程数（0=auto）",
+        "device": "KNN 设备 auto/cpu/cuda（CLI --device 优先）",
+        "pixel_cache_mb": "像素缓存预算：同图在掩膜/特征/图间终验间复用解码结果",
+        "feat_cache_mb": "图间 SIFT 特征缓存预算：同一张图参与多对终验只检测一次",
+        "feat_disk_cache": "掩膜/SIFT 磁盘缓存：调参重跑直接命中（键=文件字节 sha×参数摘要）",
+        "disk_cache_mb": "磁盘缓存预算（超限按最旧淘汰）",
+        "cache_dir": "磁盘缓存目录（空=用户主目录 .copycatch/featcache）",
     }
     lines = ["# CopyCatch 配置模板（TOML）。删除不想覆盖的行 = 使用内置默认。"]
     for sec, keys in DEFAULTS.items():

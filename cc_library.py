@@ -49,6 +49,8 @@ import selfdup_detect as sd
 import cc_model as ccm
 import cc_config as ccc
 import cc_features as ccf
+import cc_perf as ccp
+import cc_diskcache as ccd
 
 try:
     import faiss  # 可选：缺失退化为 numpy 分块暴力（同一接口）
@@ -323,34 +325,47 @@ class Library:
                                     timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
                                     files=len(files), images_added=0)
         existing_shas = {im["sha256"] for im in source.meta["images"]}
+        threads = self.cfg["perf"]["threads"] or ccp.auto_threads()
+        shard_max = self.cfg["db"]["shard_max"]
         for fi, f in enumerate(files, 1):
             _emit("stage", fi / (len(files) + 1), f"入库 {fi}/{len(files)}: {f.name}")
             recs = ce.extract_images(f, tmp)
-            for rec in recs:
+            # 计算趟（掩膜+特征+dhash）逐图并行——cv2/numpy 释放 GIL、逐记录
+            # 独立无 RNG；像素只在线程内使用即释放。写入趟串行保序：image_id
+            # 分配、分片追加、sqlite 与 source.json 的顺序与串行版一致。
+            snapshot_shas = set(existing_shas)
+
+            def _prep(rec):
                 img, alpha = sd._imread_with_alpha(Path(rec["path"]))
                 if img is None:
-                    continue
+                    return None
                 sha = hashlib.sha256(img.tobytes()).hexdigest()
-                if sha in existing_shas:
-                    continue        # 来源内幂等；跨来源并存（不查全局）
+                if sha in snapshot_shas:   # 来源内幂等；跨来源并存（不查全局）
+                    return None
+                mi = ccf.natural_mask(img, alpha, self.cfg)
+                segs = ccf.local_for_index(img, alpha, self.cfg,
+                                           mirror=False, mi=mi)
+                return dict(rec=rec, sha=sha, mi=mi, segs=segs,
+                            dhash=ccf.dhash(img))
+            preps = [p for p in ccp.map_lim(_prep, recs, threads) if p]
+            for prep in preps:
+                rec, sha = prep["rec"], prep["sha"]
+                mi, segs = prep["mi"], prep["segs"]
                 image_id = self._alloc_image_id()
                 # 媒体副本落位：image_id 命名防冲突，tmp 清理防孤儿
                 stem = Path(rec["name"]).stem or f"img{image_id:05d}"
                 media_name = f"img{image_id:05d}_{stem}.png"
                 media_dst = source.dir / "media" / media_name
                 Path(rec["path"]).replace(media_dst)
-                mi = ccf.natural_mask(img, alpha, self.cfg)
-                segs = ccf.local_for_index(img, alpha, self.cfg,
-                                           mirror=False, mi=mi)
-                n_desc = source.append_features(
-                    image_id, segs, self.cfg["db"]["shard_max"])
+                n_desc = source.append_features(image_id, segs, shard_max)
                 source.meta["images"].append(dict(
                     image_id=image_id, sha256=sha, name=rec["name"],
                     src_kind=rec["src_kind"], width=rec["width"],
-                    height=rec["height"], dhash=ccf.dhash(img),
+                    height=rec["height"], dhash=prep["dhash"],
                     n_desc=n_desc, low_info=mi["low_info"],
                     natural_ratio=mi["ratios"]["natural_ratio"],
-                    locator=rec["locator"], media="media/" + media_name))
+                    locator=rec["locator"], media="media/" + media_name,
+                    fkey=rec.get("fkey")))
                 with self._hash_conn:
                     self._hash_conn.execute(
                         "INSERT OR IGNORE INTO hashes(sha256, source_id, image_id) "
@@ -558,30 +573,67 @@ class Library:
                 source_name=source.meta["name"], name=im["name"],
                 votes=nv, score=round(nv / max(min(nq, im["n_desc"] or 1), 1), 3)))
 
-        # ④ reduce：top-K 终验（与单批同一套闸与掩膜）
+        # ④ reduce：top-K 终验（与单批同一套闸与掩膜）。分块并行：块内
+        # 候选各自终验（互相独立；像素/特征缓存线程安全、GPU KNN 锁内
+        # 串行、RANSAC 重启进进程池逐作业种子复位），块边界按候选序做
+        # votes/n_verified 闸门与 matches 追加——输出与串行版逐位一致
+        # （超闸候选的计算白做即弃，上限一个块）。
         n_verified = sum(1 for m in matches
                          if m["verdict"]["level"] == ccm.VERIFIED
                          and m["geometry"]["transform_type"] != "identity")
         if verify and qmat.shape[0]:
-            fa = ccf.local_for_pair(img, self.cfg, mi)
-            for cand in candidates:
-                if cand["votes"] < min_votes or n_verified >= top_k:
-                    continue
+            perf = self.cfg["perf"]
+            threads = perf["threads"] or ccp.auto_threads()
+            use_cuda = ccp.use_cuda(perf["device"])
+            runner = sd.dispatch_pair_restart
+            disk = ccd.DiskFeatCache.open_default(
+                perf["feat_disk_cache"], perf["disk_cache_mb"],
+                perf["cache_dir"])
+            feat_ns = ccf.cache_ns(self.cfg)
+            pair_cache = ccf.PairFeatureCache(
+                int(perf["feat_cache_mb"]) * 1_000_000,
+                disk=disk, ns=feat_ns)
+            qfkey = ccd.file_sha256(qpath)
+            fa = ccf.pair_gate(img, self.cfg, mi, pair_cache, str(qpath),
+                               fkey=qfkey)
+            _fkeys: dict[str, str] = {}
+
+            def _media_fkey(mkey: str, im: dict) -> str | None:
+                fk = im.get("fkey")
+                if fk:
+                    return fk
+                if mkey not in _fkeys:
+                    try:
+                        _fkeys[mkey] = ccd.file_sha256(mkey)
+                    except OSError:
+                        return None
+                return _fkeys[mkey]
+
+            def _one(cand):
                 source, im = idx[cand["image_id"]]
-                cimg, calpha = sd._imread_with_alpha(Path(source.dir) / im["media"])
+                mkey = str(Path(source.dir) / im["media"])
+                cimg, calpha = ccp.pixels(Path(mkey))
                 if cimg is None or im.get("low_info"):
-                    continue
+                    return None
                 # 媒体副本保 RGBA：掩膜必须带 alpha（T28c——不带 alpha 时透明
                 # 像素的 RGB 残值会让 natural_mask 把真区域 keep 打到 0，
                 # 图片1 媒体副本实测 0.000 vs 0.350、真簇 159 内点消失）
-                fb = ccf.local_for_pair(
-                    cimg, self.cfg,
-                    mi=ccf.natural_mask(cimg, calpha, self.cfg))
+                fb = ccf.pair_gate(
+                    cimg, self.cfg, mi=ccf.natural_mask(cimg, calpha, self.cfg),
+                    pair_cache=pair_cache, key=mkey, fkey=_media_fkey(mkey, im))
                 if fa is None or fb is None:
-                    continue
+                    return None
+                up = 2 if (img.shape[0] * img.shape[1] < 400_000
+                           and im["width"] * im["height"] < 400_000) else 1
+                pairfeats = (pair_cache.bundle(str(qpath), img, fa[1], up,
+                                               fkey=qfkey),
+                             pair_cache.bundle(mkey, cimg, fb[1], up,
+                                               fkey=_media_fkey(mkey, im)))
                 payloads = ce.similar_pair_multi(
                     fa, fb, min_inliers, ncc_thr, rank_offset,
-                    imgA=img, imgB=cimg)
+                    imgA=img, imgB=cimg, pairfeats=pairfeats,
+                    use_cuda=use_cuda, runner=runner, threads=threads)
+                built = []
                 rej_taken = False
                 produced = False
                 for payload in payloads:
@@ -598,57 +650,82 @@ class Library:
                         region_grown=payload["region_grown"],
                         matches_sample=payload["matches_sample"],
                         self_hit=(im["sha256"] == sha),
-                        result_id=f"l{len(matches)}",
                         ncc_thr=ncc_thr, rank_offset=rank_offset)
                     if match["verdict"]["level"] == ccm.VERIFIED:
-                        matches.append(match)
-                        n_verified += 1
+                        built.append(("v", match))
                         produced = True
                     elif match["verdict"]["level"] == ccm.CANDIDATE:
-                        matches.append(match)   # 候选同源：几何一致、相关中等
+                        built.append(("c", match))  # 候选同源：几何一致、相关中等
                         produced = True
                     elif not rej_taken:
                         rej_taken = True  # 每对只保留最优一条近失证据
-                        matches.append(match)
+                        built.append(("r", match))
                 # 粗扫候选层（T28e）：SIFT 尺度范围外的高保真缩放副本
                 # （≥4× 裁剪放大，重打分 ≥0.75）。注意：重度降采样的重
                 # 渲染（如图片2 灰框 ~100px 同视野）与无关点云在像素层
                 # 不可分（0.53 vs 0.5-0.6，模板/星座均无判别力），属语义
                 # 层工作，本层有意不放行——宁缺毋滥。
+                cs = None
                 if not produced and cand["votes"] >= min_votes:
                     cs = _coarse_scan(img, cimg)
-                    if cs is not None:
-                        wa = img.shape[0] * img.shape[1]
-                        wb = cimg.shape[0] * cimg.shape[1]
-                        pa = cs["poly_a"]
-                        pb = cs["poly_b"]
-                        matches.append(ccm.make_match(
-                            "library", side_q,
-                            ccm.make_side(None, self._asset_inline(source, im)),
-                            model="homography", variant="direct",
-                            matrix=cs["matrix"].tolist(), inliers=0,
-                            ncc=round(cs["score"], 4), rank_ncc=None,
-                            votes=cand["votes"],
-                            poly_a=[[float(v[0]), float(v[1])] for v in pa],
-                            poly_b=[[float(v[0]), float(v[1])] for v in pb],
-                            overlap_frac_a=round(
-                                abs(pa[:, 0].max()-pa[:, 0].min())
-                                * abs(pa[:, 1].max()-pa[:, 1].min()) / wa, 4),
-                            overlap_frac_b=round(
-                                abs(pb[:, 0].max()-pb[:, 0].min())
-                                * abs(pb[:, 1].max()-pb[:, 1].min()) / wb, 4),
-                            region_grown=False,
-                            matches_sample=[],
-                            self_hit=(im["sha256"] == sha),
-                            result_id=f"l{len(matches)}",
-                            ncc_thr=ncc_thr, rank_offset=rank_offset,
-                            force_level=ccm.CANDIDATE,
-                            reason=(f"低分辨率粗扫同源候选：模糊匹配相关 "
-                                    f"{cs['score']:.2f}（尺度≈"
-                                    f"{1/max(cs['matrix'][0][0], 1e-6):.1f}× "
-                                    f"{'放大' if cs['matrix'][0][0] > 1 else '缩小'}"
-                                    f"重渲染特征）——几何层无法成簇的高倍缩放"
-                                    f"副本，建议人工复核")))
+                return built, cs, cand, source, im
+
+            def _append(res):
+                built, cs, cand, source, im = res
+                for _tag, match in built:
+                    match["result_id"] = f"l{len(matches)}"
+                    matches.append(match)
+                    if _tag == "v":
+                        n_verified_local[0] += 1
+                if cs is not None:
+                    wa = img.shape[0] * img.shape[1]
+                    wb = im["width"] * im["height"]
+                    pa = cs["poly_a"]
+                    pb = cs["poly_b"]
+                    m = ccm.make_match(
+                        "library", side_q,
+                        ccm.make_side(None, self._asset_inline(source, im)),
+                        model="homography", variant="direct",
+                        matrix=cs["matrix"].tolist(), inliers=0,
+                        ncc=round(cs["score"], 4), rank_ncc=None,
+                        votes=cand["votes"],
+                        poly_a=[[float(v[0]), float(v[1])] for v in pa],
+                        poly_b=[[float(v[0]), float(v[1])] for v in pb],
+                        overlap_frac_a=round(
+                            abs(pa[:, 0].max()-pa[:, 0].min())
+                            * abs(pa[:, 1].max()-pa[:, 1].min()) / wa, 4),
+                        overlap_frac_b=round(
+                            abs(pb[:, 0].max()-pb[:, 0].min())
+                            * abs(pb[:, 1].max()-pb[:, 1].min()) / wb, 4),
+                        region_grown=False,
+                        matches_sample=[],
+                        self_hit=(im["sha256"] == sha),
+                        ncc_thr=ncc_thr, rank_offset=rank_offset,
+                        force_level=ccm.CANDIDATE,
+                        reason=(f"低分辨率粗扫同源候选：模糊匹配相关 "
+                                f"{cs['score']:.2f}（尺度≈"
+                                f"{1/max(cs['matrix'][0][0], 1e-6):.1f}× "
+                                f"{'放大' if cs['matrix'][0][0] > 1 else '缩小'}"
+                                f"重渲染特征）——几何层无法成簇的高倍缩放"
+                                f"副本，建议人工复核"))
+                    m["result_id"] = f"l{len(matches)}"
+                    matches.append(m)
+
+            n_verified_local = [n_verified]
+            chunk = max(1, threads)
+            for start in range(0, len(candidates), chunk):
+                seg = candidates[start:start + chunk]
+                # map 保位（跳过者为 None 占位）；闸门与追加按候选序进行，
+                # n_verified 演进与串行版一致
+                for cand, res in zip(seg, ccp.map_lim(_one, seg, threads)):
+                    if res is None:
+                        continue
+                    if cand["votes"] < min_votes or n_verified_local[0] >= top_k:
+                        continue
+                    _append(res)
+                if n_verified_local[0] >= top_k:
+                    break
+            n_verified = n_verified_local[0]
 
         env = ccm.envelope(
             "library-search", qpath,

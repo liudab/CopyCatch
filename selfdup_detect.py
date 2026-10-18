@@ -49,6 +49,7 @@ import json
 import multiprocessing
 import os
 import sys
+import threading
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
@@ -58,6 +59,43 @@ import numpy as np
 
 # Windows 中文路径：OpenCV imwrite/imread 会静默失败，必须走字节编解码
 sys.stdout.reconfigure(encoding="utf-8")
+
+# ---------------------------------------------------------------- 并行/设备配置
+# 性能铁律（2026-09-29 显卡驱动崩溃教训）：GPU（torch CUDA）只允许主引擎
+# 进程持有——池子子进程各自建 CUDA 上下文并发跑 cdist 会打爆显存把 WDDM
+# 驱动整个拖崩（重启级故障）。所有池子负载一律 CPU；主进程 GPU 调用经
+# _GPU_LOCK 串行。线程池只承载无 RNG 的计算（检测/掩膜/NCC/渲染）；一切
+# RANSAC 要么在主线程串行，要么在带逐作业种子复位的进程池内核里。
+
+_GPU_LOCK = threading.Lock()
+_GPU_OK = True        # 显存不足/驱动异常后粘性回退 CPU（同次运行内设备一致）
+_POOL_WORKERS = max(1, min(12, (os.cpu_count() or 4) // 2))
+_SIFT_THREADS = max(1, min(8, (os.cpu_count() or 4) // 2))
+_VERIFY_THREADS = max(1, min(8, (os.cpu_count() or 4) // 2))
+
+
+def set_parallel(sift_threads: int | None = None,
+                 verify_threads: int | None = None,
+                 pool_workers: int | None = None) -> None:
+    """引擎侧按配置 [perf] 覆盖并行度（0/None 保持 auto）。
+    pool_workers 必须在首次派发作业前设置（池为懒创建单例）。"""
+    global _SIFT_THREADS, _VERIFY_THREADS, _POOL_WORKERS
+    if sift_threads:
+        _SIFT_THREADS = max(1, sift_threads)
+    if verify_threads:
+        _VERIFY_THREADS = max(1, verify_threads)
+    if pool_workers:
+        _POOL_WORKERS = max(2, pool_workers)
+
+
+def _thread_map(fn, items, workers: int):
+    """有界并行 map：结果顺序 == 输入顺序（与调度无关）。fn 必须无 RNG。
+    workers ≤1 或序列过短时退化为串行——与历史行为逐位一致。"""
+    items = list(items)
+    if workers <= 1 or len(items) < 2:
+        return [fn(x) for x in items]
+    with ThreadPoolExecutor(max_workers=min(workers, len(items))) as ex:
+        return list(ex.map(fn, items))
 
 
 # ---------------------------------------------------------------- IO
@@ -300,12 +338,111 @@ def sift_match(imgA: np.ndarray, imgB: np.ndarray, min_inliers: int,
     return best
 
 
+def pair_detect(ch: np.ndarray, mask: np.ndarray | None = None,
+                variants=("direct", "mirror_h", "mirror_v")) -> dict:
+    """单图逐变体原生 SIFT 检测 + 掩膜过滤（pair_clusters 的检测段拆出，
+    供图间终验的 per-image 缓存复用——同一张图参与多对终验只检测一次）。
+    mask：uint8（255=保留），与 pair_clusters 现场检测同参
+    （nfeatures=0/contrast=0.012/edge=12），检出结果与现场逐位一致。
+    镜像变体在翻转图上原生检测（T3），返回 pts/desc 均在变体坐标系内。"""
+    flips = {"direct": None, "mirror_h": 1, "mirror_v": 0}
+    out = {}
+    for variant in variants:
+        flipcode = flips[variant]
+        img = ch if flipcode is None else cv2.flip(ch, flipcode)
+        m = mask if flipcode is None or mask is None else cv2.flip(mask, flipcode)
+        sift = cv2.SIFT_create(nfeatures=0, contrastThreshold=0.012,
+                               edgeThreshold=12)
+        kp, de = sift.detectAndCompute(img, m)
+        if de is None or len(kp) == 0:
+            out[variant] = (np.zeros((0, 2), np.float32),
+                            np.zeros((0, 128), np.float32))
+            continue
+        if m is not None:
+            sel = [i for i, k in enumerate(kp)
+                   if m[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
+            out[variant] = (np.float32([kp[i].pt for i in sel]), de[sel])
+        else:
+            out[variant] = (np.float32([k.pt for k in kp]), de)
+    return out
+
+
+def pair_matches(deA: np.ndarray, deB: np.ndarray,
+                 use_cuda: bool = False):
+    """pair_clusters 的匹配段：精确 KNN(k=2) + 有效性过滤。
+    返回 (ia, ib, rt)——rt = d0/d1 供比值阶梯在重启内核里反复使用。"""
+    idx, dist = _knn(deA, deB, 2, use_cuda)
+    valid = np.isfinite(dist[:, 0]) & (dist[:, 1] > 1e-6)
+    ia = np.where(valid)[0]
+    return ia, idx[ia, 0], dist[ia, 0] / dist[ia, 1]
+
+
+# 大对 KNN 池化阈值：|A|·|B| ≥ 4e8（≈20k×20k）才值得进池——KNN 是内存
+# 带宽型计算，主进程单算一个大对要分钟级；池化后多 worker 并行吃满带宽
+# （30MP×30MP 对的 12 次 KNN 实测主进程串行 20min+ 仍未完成）。
+_POOL_MATCH_MIN = 400_000_000
+
+
+def _pair_match_kernel(payload):
+    """图间大对的单变体 KNN 内核（可在子进程运行，纯 CPU）：每个变体
+    一个作业、多 worker 并行（一个作业装全部变体会退化成单 worker 串行）。
+    精确 KNN 纯函数——结果只依赖输入与 BLAS 线程布局，池内布局固定
+    故可复现。payload=(deA, variant, deB)，返回 (variant, ia, ib, rt)。"""
+    (deA, variant, deB) = payload
+    return variant, *pair_matches(deA, deB, False)
+
+
+def _pair_restart_kernel(payload):
+    """pair_clusters 单次重启的进程池内核：种子复位 + 3 变体 × 阶梯迭代
+    RANSAC。检测与 KNN 已在调用方完成（载荷 = 每变体匹配三元组 + 点集，
+    MB 级）。变体间经 max_clusters 上限与 RNG 消耗序列耦合——必须以整次
+    重启为作业单元（拆到变体级会改变 RNG 消耗顺序，结果不可复现）。"""
+    (restart, mdata, ptsA, ptsBv, shapeA, shapeB, min_inliers,
+     reproj, max_clusters, ladder, seed0) = payload
+    cv2.setRNGSeed(seed0 + restart)
+    out: list[dict] = []
+    hB2, wB2 = shapeB[:2]
+    for variant in ("direct", "mirror_h", "mirror_v"):
+        if len(out) >= max_clusters:
+            break
+        md = mdata.get(variant)
+        if md is None:
+            continue
+        ia, ib, rt = md
+        ptsB = ptsBv[variant]
+        alive = np.ones(len(ia), bool)
+        for t in ladder:
+            while len(out) < max_clusters:
+                cand = np.where(alive & (rt < t))[0]
+                if len(cand) < min_inliers:
+                    break
+                best = _geometry_verify(ptsA[ia[cand]], ptsB[ib[cand]],
+                                        shapeA, shapeB, reproj)
+                if best is None or best["inliers"] < min_inliers:
+                    break
+                inl = best["inlier_mask"]
+                sub = cand[inl]
+                p1o = best["p1"][inl]
+                p2o = best["p2"][inl]
+                M = best["M"]
+                if variant != "direct":
+                    M, p2o = _fold_mirror(M, p2o, variant, wB2, hB2)
+                out.append(dict(model=best["model"], M=M,
+                                inliers=int(best["inliers"]),
+                                p1=p1o, p2=p2o, variant=variant,
+                                ratio_thr=float(t)))
+                alive[sub] = False
+    return out
+
+
 def pair_clusters(chA: np.ndarray, chB: np.ndarray, min_inliers: int = 16,
                   maskA: np.ndarray | None = None,
                   maskB: np.ndarray | None = None, reproj: float = 3.0,
                   max_clusters: int = 6,
                   ladder=(0.75, 0.80, 0.85, 0.90, 0.92, 0.94),
-                  restarts: int = 3) -> list[dict]:
+                  restarts: int = 3, featsA: dict | None = None,
+                  featsB: dict | None = None, use_cuda: bool = False,
+                  runner=None) -> list[dict]:
     """两图迭代多簇抽取（图间局部相似，T28）。
 
     图内路径的多簇杠杆（比值阶梯 × 迭代 RANSAC、抽出即移除内点继续）此前
@@ -319,66 +456,50 @@ def pair_clusters(chA: np.ndarray, chB: np.ndarray, min_inliers: int = 16,
     图片1 实测：一次运行抽到 159 内点真簇、另一次锁 64 内点噪声共识且吸收
     真匹配后再无可抽簇）——固定种子集独立重启，合并按内点包围盒 IoU 去重，
     真簇至少在一个重启里胜出。
+    性能形态（2026-09-29）：检测与 KNN 只做一次（旧版在 restarts×变体循环
+    内重复检测 B 侧 9 次、KNN 3 次——结果确定性不变，纯浪费）；featsA/
+    featsB 传入 pair_detect 缓存结果时完全跳过现场检测，与现场逐位一致；
+    runner 把每次重启派发到进程池（种子在内核内复位）。
     返回按内点数降序的簇列表，每簇 dict(model, M, inliers, p1, p2,
     variant, ratio_thr)，M/p2 均为 B 图原坐标系。"""
-    sift = cv2.SIFT_create(nfeatures=0, contrastThreshold=0.012, edgeThreshold=12)
-    kpA, deA = sift.detectAndCompute(chA, maskA)
-    if deA is None or len(kpA) < 8:
+    if featsA is None:
+        featsA = pair_detect(chA, maskA, variants=("direct",))
+    if featsB is None:
+        featsB = pair_detect(chB, maskB)
+    ptsA, deA = featsA["direct"]
+    if deA is None or len(ptsA) < 8:
         return []
-    ptsA = np.float32([k.pt for k in kpA])
-    if maskA is not None:
-        selA = [i for i, k in enumerate(kpA)
-                if maskA[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
-        ptsA, deA = ptsA[selA], deA[selA]
-    all_out: list[dict] = []
-    for restart in range(max(1, restarts)):
-        cv2.setRNGSeed(20260928 + restart)
-        out: list[dict] = []
-        for variant, flipcode in (("direct", None), ("mirror_h", 1),
-                                  ("mirror_v", 0)):
-            if len(out) >= max_clusters:
-                break
-            imgB = chB if flipcode is None else cv2.flip(chB, flipcode)
-            mB = maskB if flipcode is None else cv2.flip(maskB, flipcode)
-            kpB, deB = sift.detectAndCompute(imgB, mB)
-            if deB is None or len(kpB) < 8:
-                continue
-            ptsB = np.float32([k.pt for k in kpB])
-            if mB is not None:
-                selB = [i for i, k in enumerate(kpB)
-                        if mB[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
-                ptsB, deB = ptsB[selB], deB[selB]
-            if len(ptsA) < 8 or len(ptsB) < 8:
-                continue
-            idx, dist = _knn(deA, deB, 2, False)
-            valid = np.isfinite(dist[:, 0]) & (dist[:, 1] > 1e-6)
-            ia = np.where(valid)[0]
-            rt = dist[ia, 0] / dist[ia, 1]
-            ib = idx[ia, 0]
-            alive = np.ones(len(ia), bool)
-            hB2, wB2 = imgB.shape[:2]
-            for t in ladder:
-                while len(out) < max_clusters:
-                    cand = np.where(alive & (rt < t))[0]
-                    if len(cand) < min_inliers:
-                        break
-                    best = _geometry_verify(ptsA[ia[cand]], ptsB[ib[cand]],
-                                            chA.shape, imgB.shape, reproj)
-                    if best is None or best["inliers"] < min_inliers:
-                        break
-                    inl = best["inlier_mask"]
-                    sub = cand[inl]
-                    p1o = best["p1"][inl]
-                    p2o = best["p2"][inl]
-                    M = best["M"]
-                    if variant != "direct":
-                        M, p2o = _fold_mirror(M, p2o, variant, wB2, hB2)
-                    out.append(dict(model=best["model"], M=M,
-                                    inliers=int(best["inliers"]),
-                                    p1=p1o, p2=p2o, variant=variant,
-                                    ratio_thr=float(t)))
-                    alive[sub] = False
-        all_out.extend(out)
+    mdata: dict[str, tuple] = {}
+    ptsBv: dict[str, np.ndarray] = {}
+    for variant, (ptsB, deB) in featsB.items():
+        ptsBv[variant] = ptsB
+    cands = [(v, featsB[v][1]) for v in featsB
+             if featsB[v][1] is not None and len(ptsA) >= 8
+             and len(featsB[v][0]) >= 8]
+    # 大对 KNN 池化（无 GPU 路径的短板）：超过阈值时每变体一个池作业
+    # （多 worker 并行吃满内存带宽）；阈值内仍在主进程算（小 KNN 池化
+    # 反被 IPC 支配）。确定性：KNN 纯函数，池内 BLAS 线程布局固定 →
+    # 同输入同输出。
+    big = (not use_cuda and cands
+           and max(len(ptsA) * len(featsB[v][0]) for v, _ in cands)
+           >= _POOL_MATCH_MIN)
+    if big:
+        deA_c = np.ascontiguousarray(deA)
+        jobs = [(deA_c, v, deB) for v, deB in cands]
+        for v, ia, ib, rt in _pool_submit(jobs, _pair_match_kernel,
+                                          force=True):
+            mdata[v] = (ia, ib, rt)
+    else:
+        for v, deB in cands:
+            mdata[v] = pair_matches(deA, deB, use_cuda)
+    seed0 = 20260928
+    payloads = [(restart, mdata, ptsA, ptsBv, chA.shape, chB.shape,
+                 min_inliers, reproj, max_clusters, ladder, seed0)
+                for restart in range(max(1, restarts))]
+    if runner is not None:
+        all_out: list[dict] = [c for res in runner(payloads) for c in res]
+    else:
+        all_out = [c for p in payloads for c in _pair_restart_kernel(p)]
     # 重启间去重：同变体、双侧内点包围盒 IoU>0.5 视为同一簇（取内点多者，
     # 列表已按内点数降序，先到先得）
     def _biou(p, q):
@@ -476,17 +597,37 @@ def structure_correlations(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
     透明区），同时不参与分位数统计。
     Pearson 对线性亮度/对比度差免疫但怕非线性色调差（gamma、局部增益）；
     Spearman 对任意单调色调变换免疫——两者联用把"亮度/色调不同"的副本
-    验证补齐。返回 (pearson, spearman)。"""
+    验证补齐。返回 (pearson, spearman)。
+    邻域裁剪（2026-09-29）：warp/模糊/拉普拉斯只算多边形 bbox + 16px 边距
+    ——全帧 32MP warp 每簇每通道组合一次是图内验证的主成本，而典型簇只占
+    图幅 3-20%。裁剪栅格上的扫描序与全帧一致（行列保序），掩膜/分位数/
+    相关逐位等价；唯一差异是 warp 插值的浮点平移复合（~1e-7，第 4 位
+    小数不受影响）。掩膜先取整再减整数偏移（round(a-b) 在 .5 边界会翻转）。"""
     hB, wB = chB.shape[:2]
-    if M.shape == (3, 3):
-        warpA = cv2.warpPerspective(chA, M, (wB, hB), flags=cv2.INTER_LINEAR)
+    px = np.round(polyB).astype(np.int32)
+    _m = 16  # 边距 ≥ 模糊核/拉普拉斯/腐蚀半径（σ=1→~4px，Laplacian 1px，erode 2px）
+    x0 = max(0, int(px[:, 0].min()) - _m)
+    x1 = min(wB, int(px[:, 0].max()) + 1 + _m)
+    y0 = max(0, int(px[:, 1].min()) - _m)
+    y1 = min(hB, int(px[:, 1].max()) + 1 + _m)
+    if x1 <= x0 or y1 <= y0:
+        return None, None
+    rw, rh = x1 - x0, y1 - y0
+    # 输出平移 T 复合进 M：采样格点与全帧一一对应（整数偏移）
+    T = np.float64([[1, 0, -x0], [0, 1, -y0], [0, 0, 1]])
+    M64 = np.asarray(M, np.float64)
+    if M64.shape == (3, 3):
+        warpA = cv2.warpPerspective(chA, (T @ M64), (rw, rh),
+                                    flags=cv2.INTER_LINEAR)
     else:
-        warpA = cv2.warpAffine(chA, M, (wB, hB), flags=cv2.INTER_LINEAR)
-    mask = np.zeros((hB, wB), np.uint8)
-    cv2.fillPoly(mask, [np.round(polyB).astype(np.int32)], 255)
+        Ml = T @ np.vstack([M64, [0, 0, 1]])
+        warpA = cv2.warpAffine(chA, Ml[:2], (rw, rh), flags=cv2.INTER_LINEAR)
+    mask = np.zeros((rh, rw), np.uint8)
+    cv2.fillPoly(mask, [(px - np.int32([x0, y0]))], 255)
     # 内缩 2px：多边形边界处存在重采样/裁边过渡像素，不参与验证
     mask = cv2.erode(mask, np.ones((5, 5), np.uint8))
-    forb = np.zeros((hB, wB), bool) if exclude is None else exclude.astype(bool)
+    forb = (np.zeros((rh, rw), bool) if exclude is None
+            else exclude[y0:y1, x0:x1].astype(bool))
     # 像素证据下限按图幅分档：300px 是多 MP 大图的标定值，对 <0.4MP 的小图
     # 相当于把证据要求按占比收紧约 6 倍——同物理内容的小图重复区会被卡死
     # （图片5 红框凸包 in_ov≈3000 恰好差一步到 P90 结构像素 300）。
@@ -496,7 +637,7 @@ def structure_correlations(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
     if int(mask.sum()) // 255 < floor:
         return None, None
     warpA = cv2.GaussianBlur(warpA, (0, 0), 1.0)
-    chBs = cv2.GaussianBlur(chB, (0, 0), 1.0)
+    chBs = cv2.GaussianBlur(chB[y0:y1, x0:x1], (0, 0), 1.0)
     lapB = np.abs(cv2.Laplacian(chBs, cv2.CV_32F, ksize=3))
     in_ov = lapB[(mask > 0) & ~forb]
     if in_ov.size < floor:
@@ -539,12 +680,6 @@ def grow_region(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
     的黑底也是复制内容）。种子凸包压住的块无条件接受——增长结果面积
     单调不减（恒 ⊇ 原凸包）。失败返回 None（调用方回退凸包）。"""
     hB, wB = chB.shape[:2]
-    if M.shape == (3, 3):
-        warpA = cv2.warpPerspective(chA, M, (wB, hB), flags=cv2.INTER_LINEAR)
-    else:
-        warpA = cv2.warpAffine(chA, M, (wB, hB), flags=cv2.INTER_LINEAR)
-    warpA = cv2.GaussianBlur(warpA, (0, 0), 1.0)
-    chBs = cv2.GaussianBlur(chB, (0, 0), 1.0)
     blk = int(np.clip(min(hB, wB) // 24, 40, 160))
     xs, ys = seed_poly[:, 0], seed_poly[:, 1]
     wx0 = max(0, int(xs.min() - 0.6 * (xs.max() - xs.min()) - blk))
@@ -557,14 +692,32 @@ def grow_region(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
     if nbx * nby > 6000:  # 防御超大窗口：放粗块
         blk = int(np.clip(max(wx1 - wx0, wy1 - wy0) // 80, blk, 480))
         nbx, nby = (wx1 - wx0) // blk, (wy1 - wy0) // blk
-    valid = np.ones((hB, wB), bool) if keep is None else (keep > 0)
-    seed_img = np.zeros((hB, wB), np.uint8)
-    cv2.fillPoly(seed_img, [np.round(seed_poly).astype(np.int32)], 1)
+    # 窗口邻域裁剪（同 structure_correlations）：warp/模糊只算增长窗口
+    # +16px 边距，块循环坐标平移进裁剪栅格；末段全帧画布保持原坐标。
+    _m = 16
+    cx0, cx1 = max(0, wx0 - _m), min(wB, wx1 + _m)
+    cy0, cy1 = max(0, wy0 - _m), min(hB, wy1 + _m)
+    T = np.float64([[1, 0, -cx0], [0, 1, -cy0], [0, 0, 1]])
+    M64 = np.asarray(M, np.float64)
+    if M64.shape == (3, 3):
+        warpA = cv2.warpPerspective(chA, (T @ M64), (cx1 - cx0, cy1 - cy0),
+                                    flags=cv2.INTER_LINEAR)
+    else:
+        Ml = T @ np.vstack([M64, [0, 0, 1]])
+        warpA = cv2.warpAffine(chA, Ml[:2], (cx1 - cx0, cy1 - cy0),
+                               flags=cv2.INTER_LINEAR)
+    warpA = cv2.GaussianBlur(warpA, (0, 0), 1.0)
+    chBs = cv2.GaussianBlur(chB[cy0:cy1, cx0:cx1], (0, 0), 1.0)
+    valid = (np.ones((cy1 - cy0, cx1 - cx0), bool) if keep is None
+             else (keep > 0)[cy0:cy1, cx0:cx1])
+    seed_img = np.zeros((cy1 - cy0, cx1 - cx0), np.uint8)
+    cv2.fillPoly(seed_img, [(np.round(seed_poly).astype(np.int32)
+                             - np.int32([cx0, cy0]))], 1)
     acc = np.zeros((nby, nbx), bool)
     for bj in range(nby):
-        y0 = wy0 + bj * blk
+        y0 = wy0 + bj * blk - cy0
         for bi in range(nbx):
-            x0 = wx0 + bi * blk
+            x0 = wx0 + bi * blk - cx0
             if seed_img[y0:y0 + blk, x0:x0 + blk].any():
                 acc[bj, bi] = True      # 种子块无条件接受
                 continue
@@ -757,22 +910,39 @@ def _knn(deA: np.ndarray, deB: np.ndarray, k: int, use_cuda: bool):
     CUDA：torch 分块 cdist + topk；CPU：numpy 分块 GEMM (|a|²+|b|²−2ab) +
     argpartition + 稳定排序。此前 CPU 走 FLANN 近似 KD-tree——随机化构建 +
     checks=64 截断使召回逐次波动，DAPI 这类小真簇在高自相似点云里时隐时现
-    （其真匹配被错误共识簇吸收），已废弃。"""
+    （其真匹配被错误共识簇吸收），已废弃。
+    CUDA 只在主进程使用（单持有者 + _GPU_LOCK 串行）；分块步长按空闲显存
+    自适应，异常/不足时粘性回退 CPU——同一次运行内设备保持一致（确定性），
+    且绝不把 CUDA 异常抛给调用方。"""
+    global _GPU_OK
     k = min(k, len(deB))
-    if use_cuda:
-        import torch
-        a = torch.as_tensor(np.ascontiguousarray(deA), dtype=torch.float32, device='cuda')
-        b = torch.as_tensor(np.ascontiguousarray(deB), dtype=torch.float32, device='cuda')
-        M = a.shape[0]
-        idx = torch.empty(M, k, dtype=torch.long, device='cuda')
-        dst = torch.empty(M, k, dtype=torch.float32, device='cuda')
-        step = 4096
-        for s in range(0, M, step):
-            d = torch.cdist(a[s:s + step], b)
-            v, i = torch.topk(d, k, dim=1, largest=False)
-            idx[s:s + step] = i
-            dst[s:s + step] = v
-        return idx.cpu().numpy(), dst.cpu().numpy()
+    if use_cuda and _GPU_OK:
+        try:
+            import torch
+            with _GPU_LOCK:
+                a = torch.as_tensor(np.ascontiguousarray(deA), dtype=torch.float32,
+                                    device='cuda')
+                b = torch.as_tensor(np.ascontiguousarray(deB), dtype=torch.float32,
+                                    device='cuda')
+                M, N = a.shape[0], b.shape[0]
+                idx = torch.empty(M, k, dtype=torch.long, device='cuda')
+                dst = torch.empty(M, k, dtype=torch.float32, device='cuda')
+                free, _total = torch.cuda.mem_get_info()
+                # 每块距离矩阵 step×N×4B，cdist 工作区再算一份；只用空闲的 1/3
+                step = int(free / 3.0 / max(N * 4 * 2, 1))
+                if step < 128:
+                    raise MemoryError(f"空闲显存不足以分块 ({free/1e9:.1f}GB, N={N})")
+                step = min(4096, step)
+                for s in range(0, M, step):
+                    d = torch.cdist(a[s:s + step], b)
+                    v, i = torch.topk(d, k, dim=1, largest=False)
+                    idx[s:s + step] = i
+                    dst[s:s + step] = v
+                return idx.cpu().numpy(), dst.cpu().numpy()
+        except Exception as e:  # noqa: BLE001  显存不足/驱动抖动：粘性回退
+            _GPU_OK = False
+            print(f"[设备] GPU KNN 不可用，本进程粘性回退 CPU（{type(e).__name__}）",
+                  flush=True)
     a = np.ascontiguousarray(deA, dtype=np.float32)
     b = np.ascontiguousarray(deB, dtype=np.float32)
     b2 = (b * b).sum(axis=1)[np.newaxis, :]
@@ -806,30 +976,68 @@ def _cross_self_match(deA: np.ndarray, ptsA: np.ndarray,
       恰能救回真对（其与第 3 候选的比值小，而第 1/2 名互比≈1 被滤）。
     - 互惠校验：自相似点云（DAPI 核群）会批量产生"核 i↔邻近核 j'"的单向错配，
       它们几何上能凑出内点不少的错误单应簇、把真簇的匹配吞掉；错配几乎不会
-      互惠，真副本双向互为最相似。返回 (ia, ib, ratio)。"""
+      互惠，真副本双向互为最相似。返回 (ia, ib, ratio)。
+    向量化（2026-09-29，与逐行版逐位一致——32MP 图 18 作业省 ~14s）：
+    - 距离比较先升 float64（逐行版 float(np.hypot(f32)) 的比较语义）；
+    - 比值 d0/max(d1,1e-6) 在 f64 域算、最终落 f32（同 Python float 路径）；
+    - 输出按 (行, 候选位) 字典序——RANSAC 对点序敏感，lexsort 复原逐行序。"""
     kk = 4 + 2 * topk
+    M, N = len(ptsA), len(ptsB)
+    if M == 0 or N == 0:
+        z2, zi = np.zeros(0, np.float32), np.zeros(0, np.int64)
+        return zi, zi.copy(), z2
     idx_f, dst_f = _knn(deA, deB, kk, use_cuda)
     idx_r, dst_r = _knn(deB, deA, kk, use_cuda)
-    rec: dict[int, set[int]] = {}
-    for j in range(len(idx_r)):
-        cands = [(int(t), float(d)) for t, d in zip(idx_r[j], dst_r[j])
-                 if float(np.hypot(*(ptsB[j] - ptsA[t]))) >= min_dist]
-        rec[j] = {t for t, _ in cands[:topk]}
-    ia, ib, rt = [], [], []
-    for i in range(len(idx_f)):
-        cands = [(int(t), float(d)) for t, d in zip(idx_f[i], dst_f[i])
-                 if float(np.hypot(*(ptsA[i] - ptsB[t]))) >= min_dist]
-        for t in range(topk):
-            if t + 1 >= len(cands):
-                break
-            t0, d0 = cands[t]
-            _, d1 = cands[t + 1]
-            if i not in rec.get(t0, ()):
-                continue
-            ia.append(i)
-            ib.append(t0)
-            rt.append(d0 / max(d1, 1e-6))
-    return np.asarray(ia, int), np.asarray(ib, int), np.asarray(rt, np.float32)
+    # 正向：每行 min_dist 过滤后按列序取前 topk 个候选（cumsum 计位，
+    # 与逐行版"过滤后子序列"等价）
+    d_f = np.hypot(ptsB[idx_f][:, :, 0] - ptsA[:, None, 0],
+                   ptsB[idx_f][:, :, 1] - ptsA[:, None, 1]).astype(np.float64)
+    ok_f = d_f >= min_dist
+    cnt_f = np.cumsum(ok_f, axis=1)
+    col_f = {}
+    for m in range(1, topk + 2):
+        hit = ok_f & (cnt_f == m)
+        col_f[m] = np.where(hit.any(axis=1), hit.argmax(axis=1), -1)
+    # 反向：互惠集合矩阵 REV[j, t] = 反向行 j 的第 t+1 个过滤候选的 i 值
+    d_r = np.hypot(ptsA[idx_r][:, :, 0] - ptsB[:, None, 0],
+                   ptsA[idx_r][:, :, 1] - ptsB[:, None, 1]).astype(np.float64)
+    ok_r = d_r >= min_dist
+    cnt_r = np.cumsum(ok_r, axis=1)
+    REV = np.full((N, topk), -1, np.int64)
+    for m in range(1, topk + 1):
+        hit = ok_r & (cnt_r == m)
+        col = np.where(hit.any(axis=1), hit.argmax(axis=1), -1)
+        valid = col >= 0
+        REV[valid, m - 1] = idx_r[valid, col[valid]]
+    # 逐 t 收集，再按 (行, t) 字典序复原逐行版输出顺序
+    rows = np.arange(M)
+    ia_l, ib_l, rt_l, tk_l = [], [], [], []
+    for t in range(topk):
+        c0, c1 = col_f[t + 1], col_f[t + 2]
+        sel = rows[(c0 >= 0) & (c1 >= 0)]
+        if sel.size == 0:
+            continue
+        cb = idx_f[sel, c0[sel]]
+        member = (REV[cb] == sel[:, None]).any(axis=1)
+        if not member.any():
+            continue
+        s = sel[member]
+        d0 = dst_f[s, c0[s]].astype(np.float64)
+        d1 = dst_f[s, c1[s]].astype(np.float64)
+        ia_l.append(s)
+        ib_l.append(cb[member])
+        rt_l.append(d0 / np.maximum(d1, 1e-6))
+        tk_l.append(np.full(s.size, t, np.int64))
+    if not ia_l:
+        z2, zi = np.zeros(0, np.float32), np.zeros(0, np.int64)
+        return zi, zi.copy(), z2
+    ia = np.concatenate(ia_l)
+    ib = np.concatenate(ib_l)
+    rt64 = np.concatenate(rt_l)
+    tk = np.concatenate(tk_l)
+    order = np.lexsort((tk, ia))
+    return (ia[order].astype(np.int64), ib[order].astype(np.int64),
+            rt64[order].astype(np.float32))
 
 
 def _unscale_matrix(M: np.ndarray, k: float) -> np.ndarray:
@@ -1057,31 +1265,49 @@ def render_cross_overview(bgr: np.ndarray, results: list[dict], outdir: Path,
 
 _JOB_SEED = 20260927
 _POOL = None
-_POOL_WORKERS = max(1, min(7, (os.cpu_count() or 4) // 4))
 
 
-def _job_kernel(payload):
-    """独立作业内核（可在子进程运行）：精确 KNN 自匹配 + 迭代 RANSAC 抽簇。
-    开头重置 RNG 种子——作业结果只依赖输入与种子，与调度/进程无关。"""
+def _match_kernel(payload):
+    """图内自匹配的 CPU 路径内核（可在子进程运行）：匹配 + 迭代 RANSAC
+    一体。KNN 是内存带宽型计算，单进程跑不满——纯 CPU 设备下整段进池
+    并行（等价旧 _job_kernel 形态，确定性同源）；池内永不触碰 CUDA。
+    GPU 设备走 _ransac_kernel（KNN 在主进程单持有者完成）。"""
     cv2.setRNGSeed(_JOB_SEED)
     (deA, ptsA, deB, ptsB, variant, shape, W_, H_, diag,
-     min_dist, min_inliers, use_cuda) = payload
+     min_dist, min_inliers) = payload
     ia, ib, rt = _cross_self_match(deA, ptsA, deB, ptsB, min_dist,
-                                   use_cuda=use_cuda)
+                                   use_cuda=False)
+    return _extract_clusters(ia, ib, rt, ptsA, ptsB, shape, W_, H_,
+                             variant, diag, min_inliers)
+
+
+def _ransac_kernel(payload):
+    """图内自匹配作业内核（可在子进程运行）：迭代 RANSAC 抽簇。
+    KNN 已在主进程完成（GPU 单持有者——2026-09-29 教训：池子子进程各自
+    建 CUDA 上下文并发 cdist 会打爆显存拖崩 WDDM 驱动；且描述子载荷
+    数十 MB/作业，匹配三元组只有 MB 级）。开头重置 RNG 种子——作业结果
+    只依赖输入与种子，与调度/进程无关，与原先"子进程内先 KNN 后抽簇"
+    逐位等价。"""
+    cv2.setRNGSeed(_JOB_SEED)
+    (ia, ib, rt, ptsA, ptsB, variant, shape, W_, H_, diag,
+     min_inliers) = payload
     return _extract_clusters(ia, ib, rt, ptsA, ptsB, shape, W_, H_,
                              variant, diag, min_inliers)
 
 
 def _pool_init():
     # 子进程：限制 BLAS 线程避免 W×T 超订（子进程 import numpy 前由父进程
-    # 设好的环境变量继承生效）；OpenCV 内部线程压 1（本进程只跑 RANSAC）
+    # 设好的环境变量继承生效）；OpenCV 内部线程压 1（本进程只跑 RANSAC，
+    # 永不触碰 CUDA——GPU 单持有者在主进程）
     cv2.setNumThreads(1)
 
 
-def _dispatch_jobs(payloads):
-    """≥2 个作业且特征量大时进进程池；小图/失败自动回退串行。"""
-    if len(payloads) < 2 or _POOL_WORKERS < 2:
-        return [_job_kernel(p) for p in payloads]
+def _pool_submit(payloads, kernel, force: bool = False):
+    """把不变载荷作业交给模块级进程池（map 保序，线程安全）；小批量/失败
+    回退串行（force=True 时单作业也进池——大对 KNN 这类分钟级作业串行
+    等于白等）。池为模块级单例（引擎目录模式多次调用复用，免重复 spawn）。"""
+    if (len(payloads) < 2 and not force) or _POOL_WORKERS < 2:
+        return [kernel(p) for p in payloads]
     global _POOL
     if _POOL is None:
         # 子进程 numpy 线程数在 import 时由环境变量决定——此刻设置即可
@@ -1093,25 +1319,43 @@ def _dispatch_jobs(payloads):
         _POOL = ProcessPoolExecutor(max_workers=_POOL_WORKERS,
                                     mp_context=ctx, initializer=_pool_init)
     try:
-        return list(_POOL.map(_job_kernel, payloads))
+        return list(_POOL.map(kernel, payloads))
     except (OSError, BrokenProcessPool, PermissionError) as e:
         print(f"[并行] 进程池不可用（{e}），回退串行")
         _POOL = None
-        return [_job_kernel(p) for p in payloads]
+        return [kernel(p) for p in payloads]
+
+
+def dispatch_intra(payloads):
+    """图内自匹配作业（_ransac_kernel）调度入口，供引擎调用。"""
+    return _pool_submit(payloads, _ransac_kernel)
+
+
+def dispatch_pair_restart(payloads):
+    """图间 pair_clusters 重启作业（_pair_restart_kernel）调度入口。"""
+    return _pool_submit(payloads, _pair_restart_kernel)
 
 
 def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
                  verify: bool = True, make_views: bool = True,
                  device: str = 'auto', ncc_thr: float = 0.8,
-                 mask: np.ndarray | None = None) -> dict:
+                 mask: np.ndarray | None = None,
+                 preloaded: tuple | None = None,
+                 progress=None, disk_cache=None, cache_ns: str = "",
+                 fkey: str | None = None) -> dict:
     """整图免分割检测：SIFT 自匹配 + 迭代 RANSAC 多簇抽取 + 结构像素 NCC。
     底色/透明/文字区块在特征提取与像素验证两层都被排除。
     mask：外部注入的扩展自然图像掩膜（bool，True=保留；阶段 3——引擎
     侧 cc_features.natural_mask 计算后传入，图表类/平坦区类别在此同样
     生效）；None 时内部计算基础掩膜（行为与历史一致）。
     device：'auto'（torch+CUDA 可用则 GPU 精确 KNN，否则 CPU numpy 精确 KNN）
-    /'cpu'/'cuda'。"""
-    bgr, alpha = _imread_with_alpha(image_path)
+    /'cpu'/'cuda'。GPU 只在本进程使用（单持有者）。
+    preloaded：(bgr, alpha|None)——引擎侧像素缓存的解码结果，免去本函数
+    再读一次盘（32MP PNG 解码一次 ~1-2s）；None 时自行读取。"""
+    if preloaded is not None and preloaded[0] is not None:
+        bgr, alpha = preloaded[0], preloaded[1]
+    else:
+        bgr, alpha = _imread_with_alpha(image_path)
     if bgr is None:
         raise SystemExit(f"无法读取图片: {image_path}")
     use_cuda = (device == 'cuda')
@@ -1121,7 +1365,7 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
             use_cuda = torch.cuda.is_available()
         except ImportError:
             use_cuda = False
-    print(f"[设备] KNN 匹配: {'CUDA(torch cdist+topk, 精确 KNN)' if use_cuda else 'CPU(FLANN KD-tree)'}")
+    print(f"[设备] KNN 匹配: {'CUDA(torch cdist+topk, 精确 KNN, 主进程单持有)' if use_cuda else 'CPU(numpy GEMM, 精确 KNN)'}")
     H0, W0 = bgr.shape[:2]
     # 小图 2× 升采样（T26）：低分辨率图（<0.4MP，与 T25 证据下限同档边界）
     # 的小结构关键点不足——图片5 黄对（30×119px 窄条）孤立可匹配仅 10 内点、
@@ -1145,52 +1389,105 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
     min_dist = max(12.0, 0.010 * diag)
     print(f"[排除区] 底色/透明/文字区块已排除，可匹配像素占比 "
           f"{keep.mean() * 100:.1f}%（图幅 {W}x{H}）")
+    if progress:
+        progress(0.05, f"掩膜完成（可匹配 {keep.mean()*100:.0f}%）")
 
-    sift = cv2.SIFT_create(nfeatures=40000, contrastThreshold=0.008, edgeThreshold=12)
     chans = best_channels(bgr, top=3)
-    feats = {}
-    for name, ch in chans:
-        empty = (np.zeros((0, 2), np.float32), np.zeros((0, 128), np.float32))
-        d = {}
-        for variant, flipcode in (('direct', None),
-                                  ('mirror_h', 1), ('mirror_v', 0)):
-            img = ch if flipcode is None else cv2.flip(ch, flipcode)
-            km = keep if flipcode is None else cv2.flip(keep, flipcode)
-            # 镜像变体必须原生检测（T3）：OpenCV 金字塔下采样核非对称
-            # （半像素平移），翻转图 DoG 极值 ≠ 直检点的精确镜像——曾实测
-            # 重映射方案位置重合仅 29%、方向角系统偏差 90°，镜像簇全部丢失
-            kp, de = sift.detectAndCompute(img, None)
-            if de is None or len(kp) == 0:
-                d[variant] = empty
-                continue
-            sel = [i for i, k in enumerate(kp)
-                   if km[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
-            d[variant] = (np.float32([kp[i].pt for i in sel]), de[sel])
-        feats[name] = d
+
+    # 9 连发检测并行（3 通道 × 3 变体）：detectAndCompute 释放 GIL 且互相
+    # 独立（SIFT 无 RNG），线程结果与串行逐位一致。镜像变体必须原生检测
+    # （T3）：OpenCV 金字塔下采样核非对称（半像素平移），翻转图 DoG 极值
+    # ≠ 直检点的精确镜像——曾实测重映射方案位置重合仅 29%、方向角系统
+    # 偏差 90°，镜像簇全部丢失。
+    def _detect_variant(job):
+        name, ch, variant, flipcode = job
+        img = ch if flipcode is None else cv2.flip(ch, flipcode)
+        km = keep if flipcode is None else cv2.flip(keep, flipcode)
+        sift = cv2.SIFT_create(nfeatures=40000, contrastThreshold=0.008,
+                               edgeThreshold=12)
+        kp, de = sift.detectAndCompute(img, None)
+        if de is None or len(kp) == 0:
+            return name, variant, (np.zeros((0, 2), np.float32),
+                                   np.zeros((0, 128), np.float32))
+        sel = [i for i, k in enumerate(kp)
+               if km[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
+        return name, variant, (np.float32([kp[i].pt for i in sel]), de[sel])
+
+    det_jobs = [(name, ch, variant, flip)
+                for name, ch in chans
+                for variant, flip in (('direct', None), ('mirror_h', 1),
+                                      ('mirror_v', 0))]
+    feats = None
+    if disk_cache is not None and cache_ns and fkey:
+        # 磁盘层（调参重跑秒级）：9 连发检测是确定性产物（同输入同输出，
+        # 参数摘要含掩膜/SIFT/cv2 版本），与现场计算逐位一致
+        d = disk_cache.load(fkey, "sift9", cache_ns)
+        if d is not None:
+            feats = {name: {v: (d[f"pts|{name}|{v}"], d[f"desc|{name}|{v}"])
+                            for v in ("direct", "mirror_h", "mirror_v")}
+                     for name, _ in chans}
+    if feats is not None:
+        print("[特征] 磁盘缓存命中（调参重跑免检测）")
+    else:
+        feats = {}
+        for name, variant, pair in _thread_map(_detect_variant, det_jobs,
+                                               _SIFT_THREADS):
+            feats.setdefault(name, {})[variant] = pair
+        if disk_cache is not None and cache_ns and fkey:
+            arrays = {}
+            for name in feats:
+                for v, (p_, d_) in feats[name].items():
+                    arrays[f"pts|{name}|{v}"] = p_
+                    arrays[f"desc|{name}|{v}"] = d_
+            disk_cache.save(fkey, "sift9", cache_ns, **arrays)
+    for name, _ in chans:
+        d = feats[name]
         print(f"[特征] 通道 {name}: direct={len(d['direct'][0])} "
               f"mirror_h={len(d['mirror_h'][0])} mirror_v={len(d['mirror_v'][0])} 点")
+    if progress:
+        nk = sum(len(feats[n][v][0]) for n in feats for v in feats[n])
+        progress(0.30, f"SIFT 完成（{nk} 关键点）")
 
     shape = (H, W)
     names = list(feats)
-    jobs = []          # (na, nb, variant) —— 每作业 = FLANN 双向 KNN + 迭代 RANSAC
+    jobs = []          # (na, nb, variant) —— 每作业 = 双向精确 KNN + 迭代 RANSAC
     for i, na in enumerate(names):
         for nb in names[i:]:
             for variant in ('direct', 'mirror_h', 'mirror_v'):
                 if len(feats[na]['direct'][0]) >= 16 and len(feats[nb][variant][0]) >= 16:
                     jobs.append((na, nb, variant))
 
-    def _job_payload(job):
-        na, nb, variant = job
-        ptsA, deA = feats[na]['direct']
-        ptsB, deB = feats[nb][variant]
-        return (deA, ptsA, deB, ptsB, variant, shape, W, H, diag,
-                min_dist, min_inliers, use_cuda)
-
-    # 进程池并行 + 每作业固定 RNG 种子：并行恢复（KNN+RANSAC 是重活），而
-    # 确定性靠"每个作业开头重置种子"保证——作业结果只依赖自身输入与种子，
-    # 与调度/进程无关（此前线程池不可行：OpenCV RANSAC 用线程局部 RNG）。
-    # 池为模块级单例（引擎目录模式多次 detect_whole 复用，免重复 spawn）。
-    job_results = _dispatch_jobs([_job_payload(j) for j in jobs])
+    # KNN/RANSAC 双路径（确定性都有逐作业种子复位保证）：
+    #   GPU —— KNN 在主进程完成（单持有者：池子子进程并发 CUDA 会打爆
+    #     显存拖崩驱动，2026-09-29 教训），载荷从描述子（数十 MB/作业）
+    #     瘦身为匹配三元组（MB 级），池只跑 CPU 的 _ransac_kernel；
+    #   CPU —— KNN 是内存带宽型计算，单进程串行跑不满（32MP 图 18 作业
+    #     实测 313s）；匹配+抽簇整段进池（_match_kernel，等价旧形态，
+    #     池内永不触碰 CUDA），多进程并行吃满带宽。
+    if use_cuda:
+        match_results = []
+        for na, nb, variant in jobs:
+            ptsA, deA = feats[na]['direct']
+            ptsB, deB = feats[nb][variant]
+            match_results.append(_cross_self_match(deA, ptsA, deB, ptsB,
+                                                   min_dist, use_cuda=True))
+        payloads = [(ia, ib, rt, feats[j[0]]['direct'][0],
+                     feats[j[1]][j[2]][0], j[2], shape, W, H, diag,
+                     min_inliers)
+                    for j, (ia, ib, rt) in zip(jobs, match_results)]
+        # 进程池并行 + 每作业固定 RNG 种子：确定性靠"每个作业开头重置种子"
+        # 保证——作业结果只依赖自身输入与种子，与调度/进程无关（此前线程池
+        # 不可行：OpenCV RANSAC 用线程局部 RNG）。池为模块级单例（引擎目录
+        # 模式多次 detect_whole 复用，免重复 spawn）。
+        job_results = _pool_submit(payloads, _ransac_kernel)
+    else:
+        payloads = [(feats[j[0]]['direct'][1], feats[j[0]]['direct'][0],
+                     feats[j[1]][j[2]][1], feats[j[1]][j[2]][0],
+                     j[2], shape, W, H, diag, min_dist, min_inliers)
+                    for j in jobs]
+        job_results = _pool_submit(payloads, _match_kernel)
+    if progress:
+        progress(0.60, f"几何抽取完成（{sum(len(c) for c in job_results)} 簇）")
     raw = []
     for (na, nb, variant), cls in zip(jobs, job_results):
         for c in cls:
@@ -1206,16 +1503,17 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
 
     def verify_and_record(cid, c, keep_unverified=True):
         """单簇验证（多边形映射 + Pearson/Spearman 双闸）+ 记录与可视化。
-        返回是否 verified。"""
+        返回 (verified, record|None)——record 由调用方按簇序聚合（T32 验证
+        并行化后线程内 append 会乱序，簇号即报告次序）。"""
         Minv = invert_model(c['M'])
         if Minv is None:
-            return False
+            return False, None
         hullA = cv2.convexHull(c['p1'].astype(np.float32)).reshape(-1, 2)
         hullB = cv2.convexHull(c['p2'].astype(np.float32)).reshape(-1, 2)
         polyB = clip_poly_rect(transform_points(c['M'], hullA), W, H)
         polyA = clip_poly_rect(transform_points(Minv, hullB), W, H)
         if polyA is None or polyB is None:
-            return False
+            return False, None
         na, nb = c['channel'].split('->')
         ncc = rank_ncc = None
         _mpx = 120 if up > 1 else None
@@ -1232,34 +1530,40 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
         # 多通道复验（灵敏度增强）：几何簇在 A 通道找到，但该区域的实际
         # 荧光信号未必在原通道最强（如绿色染料的面板在 R 通道偶然匹配）。
         # 用同一变换 M 在三个同通道组合上重验、取最优——验证不应锁定在
-        # "发现几何的通道"，且 NCC 评估成本极低
+        # "发现几何的通道"，且 NCC 评估成本极低。
+        # 并行化：各组合的 structure_correlations 互相独立（无 RNG），
+        # 并行计算后按原顺序串行择优——择优语义与串行版逐位一致
+        # （better 判定依赖随更新演进的 ncc/rank_ncc，必须保序）。
         if verify and not verified:
-            for cn in ('B', 'G', 'R'):
-                for cm in ('B', 'G', 'R'):
-                    if cn not in chan_img or cm not in chan_img:
-                        continue
-                    if (cn, cm) == (na, nb):
-                        continue
-                    ncc2, rank2 = structure_correlations(
-                        chan_img[cn], chan_img[cm], c['M'], polyB, exclude=(keep == 0),
-                        min_px=_mpx)
-                    if (ncc2 is None):
-                        continue
-                    better = ((ncc is None)
-                              or (ncc2 > (ncc or -1) + 0.02)
-                              or (rank2 is not None and rank_ncc is not None
-                                  and rank2 > rank_ncc + 0.02))
-                    if better:
-                        ncc, rank_ncc = ncc2, rank2
-                        c['channel'] = f'{cn}->{cm}'
-                        na, nb = cn, cm
+            combos = [(cn, cm) for cn in ('B', 'G', 'R') for cm in ('B', 'G', 'R')
+                      if cn in chan_img and cm in chan_img
+                      and (cn, cm) != (na, nb)]
+            combo_res = _thread_map(
+                lambda cc: structure_correlations(
+                    chan_img[cc[0]], chan_img[cc[1]], c['M'], polyB,
+                    exclude=(keep == 0), min_px=_mpx),
+                combos, _VERIFY_THREADS)
+            for (cn, cm), (ncc2, rank2) in zip(combos, combo_res):
+                if (ncc2 is None):
+                    continue
+                better = ((ncc is None)
+                          or (ncc2 > (ncc or -1) + 0.02)
+                          or (rank2 is not None and rank_ncc is not None
+                              and rank2 > rank_ncc + 0.02))
+                if better:
+                    ncc, rank_ncc = ncc2, rank2
+                    c['channel'] = f'{cn}->{cm}'
+                    na, nb = cn, cm
             verified = ((ncc is not None and ncc >= ncc_thr)
                         or (rank_ncc is not None and rank_ncc >= ncc_thr + 0.05
                             and ncc is not None and ncc >= 0.5))
         if verified:
-            # 区域增长：凸包 → 真实复制边界（面积单调不减，失败回退凸包）
-            polyB_g = grow_region(chan_img[na], chan_img[nb], c['M'], polyB, keep)
-            polyA_g = grow_region(chan_img[nb], chan_img[na], Minv, polyA, keep)
+            # 区域增长：凸包 → 真实复制边界（面积单调不减，失败回退凸包）。
+            # 双向 grow 互相独立（无 RNG），并行计算
+            polyB_g, polyA_g = _thread_map(
+                lambda t: grow_region(t[0], t[1], t[2], t[3], t[4]),
+                [(chan_img[na], chan_img[nb], c['M'], polyB, keep),
+                 (chan_img[nb], chan_img[na], Minv, polyA, keep)], 2)
             grown = polyB_g is not None or polyA_g is not None
             if polyB_g is not None:
                 polyB = polyB_g
@@ -1283,8 +1587,9 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
               f"NCC={ncc if ncc is None else round(ncc, 3)}"
               f" rank={rank_ncc if rank_ncc is None else round(rank_ncc, 3)} verified={verified}")
 
+        rec = None
         if keep_unverified or verified:
-            results.append(dict(
+            rec = dict(
                 cluster=cid, channel=c['channel'], variant=c['variant'], model=c['model'],
                 matrix=np.asarray(Mout).tolist(), inliers=c['inliers'],
                 ratio_threshold=c['ratio_thr'],
@@ -1294,10 +1599,10 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
                 region_grown=bool(grown),
                 structure_ncc=None if ncc is None else round(ncc, 4),
                 structure_rank_ncc=None if rank_ncc is None else round(rank_ncc, 4),
-                verified=bool(verified)))
+                verified=bool(verified))
             # 抽样内点对存档：交叉总览重绘连线、报告可复现
             _step = max(1, c['inliers'] // 300)
-            results[-1]['matches_sample'] = [
+            rec['matches_sample'] = [
                 [float(a[0]), float(a[1]), float(b[0]), float(b[1])]
                 for a, b in zip(p1_out[::_step], p2_out[::_step])][:300]
 
@@ -1314,12 +1619,38 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
             reg = draw_poly_filled(reg, polyB_out, (0, 0), (0, 0, 255), 0.22)
             put_label(reg, f"dup region #{cid}  {frac * 100:.1f}% of image", (10, 26))
             imwrite_cn(outdir / f"整图重复区域_簇{cid}.png", reg)
-        return verified
+        return verified, rec
+
+    # 验证两阶段（T32）：阶段一按簇并行——验证段全程无 RNG（NCC/多通道
+    # 复验/区域增长/渲染），簇间互不依赖，结果与串行逐位一致；阶段二的
+    # "拒绝簇分裂复验"是验证流程中唯一消耗主线程 RNG 的环节（其 RANSAC
+    # 无种子复位、依赖此前消耗序）——必须串行且按簇序执行，RNG 序列与
+    # 旧版完全一致。记录按簇序聚合（主簇在前、分裂子簇随其父之后集中，
+    # 与旧版的逐簇交错排列不同但内容一致）。
+    done_v = [0]
+    lock_v = threading.Lock()
+
+    def _phase1(kc):
+        k, c = kc
+        out = verify_and_record(k, c)
+        with lock_v:
+            done_v[0] += 1
+            if progress and len(clusters):
+                progress(0.60 + 0.36 * done_v[0] / len(clusters),
+                         f"簇验证 {done_v[0]}/{len(clusters)}")
+        return out
+
+    phase1 = _thread_map(_phase1, list(enumerate(clusters, 1)), _VERIFY_THREADS)
+    for _ok, rec in phase1:
+        if rec is not None:
+            results.append(rec)
 
     next_id = len(clusters) + 1
-    for k, c in enumerate(clusters, 1):
-        if verify_and_record(k, c):
+    for k, (c, (ok, _rec)) in enumerate(zip(clusters, phase1), 1):
+        if ok:
             continue
+        if progress and len(clusters):
+            progress(0.96 + 0.02 * k / len(clusters), f"分裂复验 {k}/{len(clusters)}")
         # 拒绝簇再分裂复验：一个簇可能把多行/多块的重复捆进同一个全局变换
         #——各行裁剪偏移的差异小于 RANSAC 容差（几何上仍是好内点），
         # 但足以把像素级相关拖下阈值。对内点沿主轴对半分、各自重拟合模型
@@ -1345,7 +1676,9 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
             sc['channel'] = c['channel']
             sc['variant'] = c['variant']
             # 分裂子簇只记录通过验证的（避免报告里堆满父簇的翻版）
-            verify_and_record(next_id, sc, keep_unverified=False)
+            _v, sub_rec = verify_and_record(next_id, sc, keep_unverified=False)
+            if sub_rec is not None:
+                results.append(sub_rec)
             next_id += 1
 
     cross = render_cross_overview(bgr0, results, outdir) if make_views else []

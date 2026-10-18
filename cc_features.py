@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import math
 import sys
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 import cv2
@@ -267,3 +269,146 @@ def local_for_index(img_bgr: np.ndarray, alpha: np.ndarray | None,
                          for i in sel],
                         _norm(de[sel])))
     return out
+
+
+# ---------------------------------------------------------------- 图间特征缓存
+
+def cache_ns(cfg: dict) -> str:
+    """磁盘特征缓存的参数摘要（版本 + 掩膜/SIFT 参数）——改参数即整体
+    失效，绝不串味。cv2/numpy 版本入键：不同版本的 SIFT/浮点行为不同。"""
+    import hashlib
+    import cv2 as _cv2
+    f = cfg["features"]
+    blob = dict(ver="cc_diskcache.CACHE_VER+" + _cv2.__version__ + "+np"
+                + np.__version__,
+                mask=cfg["mask"],
+                sift_whole=[40000, 0.008, 12],
+                sift_pair=[0, f["sift_pair_contrast"], f["sift_pair_edge"]])
+    return hashlib.sha256(repr(sorted(blob.items())).encode()).hexdigest()[:16]
+
+
+class _PairBundle:
+    """单图 × 升采样倍率的图间终验特征束：{通道: {变体: (pts, desc)}}，
+    通道惰性检测（similar_pair_multi 的通道早停让多数图只碰 gray 就够）。
+    检测参数与 sd.pair_clusters 现场检测完全同参（nfeatures=0/0.012/12，
+    掩膜 uint8），结果与现场逐位一致——缓存只是把"每对终验都重检测"变为
+    "每图每通道每变体只检测一次"。pts/desc 在变体坐标系内（镜像帧）。"""
+
+    def __init__(self, cache: "PairFeatureCache", img_bgr: np.ndarray,
+                 mask_u8: np.ndarray | None, up: int, fkey: str | None):
+        self._cache = cache
+        self._fkey = fkey
+        self._up = up
+        self._lock = threading.Lock()
+        self._chans: dict[str, dict] = {}
+        self.nbytes = 0
+        h, w = img_bgr.shape[:2]
+        if up > 1:
+            # 与 similar_pair_multi 的升采样同法（INTER_CUBIC / INTER_NEAREST）
+            img_up = cv2.resize(img_bgr, (w * up, h * up),
+                                interpolation=cv2.INTER_CUBIC)
+            mask_up = (cv2.resize(mask_u8, (w * up, h * up),
+                                  interpolation=cv2.INTER_NEAREST)
+                       if mask_u8 is not None else None)
+        else:
+            img_up, mask_up = img_bgr, mask_u8
+        gray = (cv2.cvtColor(img_up, cv2.COLOR_BGR2GRAY)
+                if img_up.ndim == 3 else img_up)
+        self._chs = {"gray": gray, "B": img_up[:, :, 0],
+                     "G": img_up[:, :, 1], "R": img_up[:, :, 2]}
+        self._mask = mask_up
+
+    def channel(self, name: str) -> dict:
+        with self._lock:
+            if name in self._chans:
+                return self._chans[name]
+        # 磁盘层（同输入必同输出的确定性产物；调参重跑秒级的关键）
+        disk, ns = self._cache.disk, self._cache.ns
+        if disk is not None and self._fkey and ns:
+            d = disk.load(self._fkey, "pairch", f"{ns}|up{self._up}|{name}")
+            if d is not None:
+                feats = {v: (d[f"pts|{v}"], d[f"desc|{v}"])
+                         for v in ("direct", "mirror_h", "mirror_v")}
+                with self._lock:
+                    if name not in self._chans:
+                        self._chans[name] = feats
+                        self._cache._account(self, feats)
+                return self._chans[name]
+        feats = sd.pair_detect(self._chs[name], self._mask)
+        if disk is not None and self._fkey and ns:
+            disk.save(self._fkey, "pairch", f"{ns}|up{self._up}|{name}",
+                      **{f"pts|{v}": feats[v][0] for v in feats},
+                      **{f"desc|{v}": feats[v][1] for v in feats})
+        with self._lock:
+            if name not in self._chans:
+                self._chans[name] = feats
+                self._cache._account(self, feats)
+        return self._chans[name]
+
+
+class PairFeatureCache:
+    """图间终验的 per-image SIFT 缓存（键=媒体路径）。字节预算 LRU；
+    超预算淘汰最久未用的整束（在途引用不受影响，只是下次重算）。
+    disk/ns：可选磁盘层（cc_diskcache），fkey=媒体文件字节 sha。"""
+
+    def __init__(self, budget_bytes: int, disk=None, ns: str = ""):
+        self.budget = max(0, int(budget_bytes))
+        self.disk = disk
+        self.ns = ns
+        self._lock = threading.Lock()
+        self._d: "OrderedDict[str, _PairBundle]" = OrderedDict()
+        self._nbytes = 0
+
+    def bundle(self, key: str, img_bgr: np.ndarray,
+               mask_u8: np.ndarray | None, up: int = 1,
+               fkey: str | None = None) -> _PairBundle:
+        with self._lock:
+            hit = self._d.get(key)
+            if hit is not None:
+                self._d.move_to_end(key)
+                return hit
+        b = _PairBundle(self, img_bgr, mask_u8, up, fkey)
+        with self._lock:
+            self._d[key] = b
+            self._evict()
+        return b
+
+    def _account(self, bundle: _PairBundle, feats: dict) -> None:
+        n = sum(p.nbytes + d.nbytes
+                for p, d in feats.values())
+        with self._lock:
+            bundle.nbytes += n
+            self._nbytes += n
+            self._evict()
+
+    def _evict(self) -> None:
+        while self._nbytes > self.budget and len(self._d) > 1:
+            _, old = self._d.popitem(last=False)
+            self._nbytes -= old.nbytes
+
+    def stats(self) -> dict:
+        with self._lock:
+            return dict(bundles=len(self._d), mb=round(self._nbytes / 1e6, 1))
+
+
+def pair_gate(img_bgr: np.ndarray, cfg: dict, mi: dict | None = None,
+              pair_cache: "PairFeatureCache | None" = None,
+              key: str | None = None,
+              fkey: str | None = None) -> tuple | None:
+    """图间比对前置门（local_for_pair 的缓存版）：best_channel + 扩展掩膜，
+    关键点数下限用缓存（pair_detect，nfeatures=0）判定——与旧门
+    （nfeatures=20000 截断）等价：min_pair_kp ≪ 截断上限，截断不改变
+    "≥16 点"的判定。返回 (ch, mask_u8)；同时把 best 通道预热进缓存。"""
+    f = cfg["features"]
+    if mi is None:
+        mi = natural_mask(img_bgr, None, cfg)
+    if mi["low_info"]:
+        return None
+    bname, ch = sd.best_channels(img_bgr, top=1)[0]
+    mask_u8 = np.where(mi["keep"], np.uint8(255), np.uint8(0))
+    if pair_cache is not None and key is not None:
+        feats = pair_cache.bundle(key, img_bgr, mask_u8, 1,
+                                  fkey=fkey).channel(bname)
+        if len(feats["direct"][0]) < f["min_pair_kp"]:
+            return None
+    return ch, mask_u8
