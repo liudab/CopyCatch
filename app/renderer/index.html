@@ -1,19 +1,52 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="midnight">
 <head>
 <meta charset="UTF-8">
 <title>CopyCatch 学术图源核查</title>
+<script>
+/* 首帧主题引导：在样式表应用前落位（同步读 localStorage），避免先渲默认主题再跳变。
+   不认识的值收窄到 midnight，绝不抛。 */
+(function () {
+  try {
+    var t = localStorage.getItem('cc_theme');
+    document.documentElement.dataset.theme = (t === 'daylight') ? 'daylight' : 'midnight';
+  } catch (e) { /* localStorage 不可用则用默认 */ }
+})();
+</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<nav id="mode-nav">
+<!-- 顶栏兼任标题栏（无边框窗口）：整条可拖拽移动/双击最大化；右侧 .topbar-actions
+     与导航按钮划为 no-drag 操作区。缩放下拉在操作区最左、窗口三键最右（顺序即优先级）。 -->
+<header id="app-topbar">
   <div class="brand">CopyCatch <span>学术图源核查</span></div>
-  <button data-mode="batch" class="mode active">单批分析</button>
-  <button data-mode="library" class="mode">特征库</button>
-  <button data-mode="settings" class="mode">设置</button>
+  <nav id="mode-nav">
+    <button data-mode="batch" class="mode active">单批分析</button>
+    <button data-mode="library" class="mode">特征库</button>
+    <button data-mode="settings" class="mode">设置</button>
+  </nav>
   <span class="flex1"></span>
   <button id="btn-stop" class="btn danger small" hidden>停止任务</button>
-</nav>
+  <div class="topbar-actions">
+    <div class="pop-menu" id="zoom-menu" title="显示缩放（50% ~ 400%）">
+      <button type="button" class="btn small" id="zoom-btn"
+              aria-haspopup="listbox" aria-expanded="false" aria-label="显示缩放">100%</button>
+      <div class="pop-menu__list" id="zoom-list" role="listbox" aria-label="显示缩放" hidden></div>
+    </div>
+    <button type="button" class="btn small icon-btn" id="theme-btn" title="切换主题（午夜 / 晴空）" aria-label="切换主题">◐</button>
+    <div class="winctl">
+      <button type="button" class="winctl__btn" id="win-min" title="最小化" aria-label="最小化">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><line x1="3.5" y1="8" x2="12.5" y2="8"/></svg>
+      </button>
+      <button type="button" class="winctl__btn" id="win-max" title="最大化" aria-label="最大化">
+        <svg id="win-max-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.6"/></svg>
+      </button>
+      <button type="button" class="winctl__btn winctl__btn--close" id="win-close" title="关闭" aria-label="关闭">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
 
 <div id="progress-row" hidden>
   <div id="progress-bar"><div id="progress-fill"></div></div>

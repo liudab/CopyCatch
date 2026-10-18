@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell, protocol, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol, net, screen } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -24,21 +24,111 @@ function engineCommand(device) {
   return { cmd: py, prefix: [ENGINE_PY] };
 }
 
+// ---------------------------------------------------------------- 显示缩放（预设档）
+// 词表与校验区间是单一来源（渲染层的下拉从 preload 的 getZoomPresets 取同一份，
+// 不再各写一份——两份必然漂移）。持久化在 userData/settings.json，原子写。
+const ZOOM_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
+const ZOOM_MIN = 0.5;
+const ZOOM_MAX = 4;
+
+function settingsPath() {
+  return path.join(app.getPath('userData'), 'settings.json');
+}
+
+function validZoom(v) {
+  return (typeof v === 'number' && Number.isFinite(v) && v >= ZOOM_MIN && v <= ZOOM_MAX)
+    ? v : 1;   // 越界/坏值一律回落 100%，绝不抛
+}
+
+function loadSettings() {
+  try {
+    const d = JSON.parse(fs.readFileSync(settingsPath(), 'utf-8'));
+    return { zoomFactor: validZoom(d.zoomFactor) };
+  } catch {
+    return { zoomFactor: 1 };
+  }
+}
+
+function saveSettings(patch) {
+  const next = { ...loadSettings(), ...patch };
+  const f = settingsPath();
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  const tmp = f + '.tmp';                       // 原子写：断电不丢整份设置
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf-8');
+  fs.renameSync(tmp, f);
+}
+
+// ---------------------------------------------------------------- 窗口（无边框）
+// frame:false —— 标题栏由顶栏兼任（整条可拖拽、双击最大化）；菜单栏不显示但不删
+// （autoHideMenuBar，保住 Ctrl+R / F12 这类人工恢复手段）。窗口三键与缩放下拉
+// 的真身在下面两条闭集合 IPC 通道里，渲染层只能点名、不能传任意参数。
+
 function createWindow() {
+  const current = loadSettings();
+  // 窗口尺寸必须服从工作区（DIP 单位）：高 DPI 屏（如 200% 缩放）逻辑桌面
+  // 可能只有 ~960×540，固定 1480×940 会把右上角控件顶到屏幕外。窗口与最小
+  // 尺寸都按工作区收窄，并居中 —— 保证缩放/三键永远可见。
+  const wa = screen.getPrimaryDisplay().workAreaSize;
+  const width = Math.min(1480, Math.max(640, wa.width - 16));
+  const height = Math.min(940, Math.max(480, wa.height - 16));
   win = new BrowserWindow({
-    width: 1480, height: 940, minWidth: 1080, minHeight: 720,
-    backgroundColor: '#10141c',
+    width, height,
+    minWidth: Math.min(1080, width),
+    minHeight: Math.min(720, height),
+    center: true,
+    frame: false,
+    autoHideMenuBar: true,
+    backgroundColor: '#0f1218',   // = 主题 --bg 实心值：开窗防闪白
     title: 'CopyCatch 学术图源核查',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,   // preload 仅用 ipcRenderer/contextBridge，可全沙箱
+      zoomFactor: current.zoomFactor,   // 页面加载前就生效，不先渲 100% 再跳档
     },
   });
-  win.setMenuBarVisibility(false);
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+
+  // 最大化状态推送：双击标题栏这类不经按钮的路径，图标也不会慢半拍
+  const pushWinState = () => {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('window-state', { maximized: win.isMaximized() });
+    }
+  };
+  win.on('maximize', pushWinState);
+  win.on('unmaximize', pushWinState);
 }
+
+const WINDOW_ACTIONS = new Set(['minimize', 'toggle-maximize', 'close']);
+
+ipcMain.handle('window-action', (_e, action) => {
+  if (!WINDOW_ACTIONS.has(action)) {
+    throw new Error(`未知的窗口动作：${String(action)}`);   // 闭集合：只能点名
+  }
+  if (!win || win.isDestroyed()) return false;
+  if (action === 'minimize') win.minimize();
+  else if (action === 'toggle-maximize') win.isMaximized() ? win.unmaximize() : win.maximize();
+  else win.close();
+  return true;
+});
+
+ipcMain.handle('window-state', () => ({
+  maximized: !!(win && !win.isDestroyed() && win.isMaximized()),
+}));
+
+// 读当前实际 zoomFactor（Ctrl+滚轮改过也如实报），或传 preset 数字设档
+ipcMain.handle('zoom', (_e, value) => {
+  if (!win || win.isDestroyed()) return 1;
+  if (value === undefined) return win.webContents.getZoomFactor();
+  const z = Number(value);
+  if (!Number.isFinite(z) || z < ZOOM_MIN || z > ZOOM_MAX) {
+    throw new Error(`zoom 必须是 ${ZOOM_MIN}..${ZOOM_MAX} 之间的数：${String(value)}`);
+  }
+  saveSettings({ zoomFactor: z });
+  win.webContents.setZoomFactor(z);
+  return win.webContents.getZoomFactor();
+});
 
 app.whenReady().then(() => {
   protocol.handle('media', (request) => {

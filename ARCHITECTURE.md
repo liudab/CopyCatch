@@ -492,6 +492,40 @@ results.json 落地后读取。库管理通过扩展引擎 CLI 参数实现：
 `--db-create/--db-import <input> [--source <id>]`、`--db-sources`（列表）、
 `--db-remove <id>`、`--db-query <input>`、`--db-verify`。
 
+### 6.1 窗口形态与外观 as-built（2026-10-09，T33）
+
+参考 ainice-fence `docs/ui-design-spec.md`（液态玻璃）重做视觉与窗口：
+
+- **无边框窗口**（`frame:false`）+ **菜单栏不显示但不删**（`autoHideMenuBar`，
+  保住 Ctrl+R/F12）。顶栏兼任标题栏：`#app-topbar` 整条 `-webkit-app-region:
+  drag` 可拖动/双击最大化，`.topbar-actions`/`#mode-nav`/所有按钮划 `no-drag`。
+- **右上角控件**（顺序即优先级）：缩放下拉 → 主题切换 → 窗口三键
+  （− □ ✕，仅关闭键 hover 用 err 语气）。缩放为**预设档** 50%~400%
+  （词表单一来源在 main.js，preload 镜像给下拉），按钮显示 webContents
+  **实际 zoomFactor**（Ctrl+滚轮改过也如实，打开下拉即刷新）；选档 =
+  写 `userData/settings.json`（原子写） + `setZoomFactor`，开窗时经
+  `webPreferences.zoomFactor` 恢复（先生效再渲染，不跳档）；越界值回落
+  100%。窗口三键走闭集合 IPC（`window-action`），最大化图标由主进程
+  maximize/unmaximize 事件**推送**（双击标题栏也跟手）。
+- **主题**：`midnight`（默认暗）/ `daylight` 两套全套 CSS 令牌（`:root` +
+  `[data-theme]`），`index.html` 首帧同步引导 + localStorage 持久。
+  组件零硬编码色值；语义色不换色相只调明暗（浅色底压暗保对比度）。
+- **防遮挡层级**：`#app-topbar` z-index 30 < `.pop-menu__list` 60 <
+  `#detail-modal` 100；顶栏不设 overflow 裁剪；浮层用实心底 + shadow-pop。
+  验收含 elementFromPoint 三点探针（下拉上/中/下命中均在菜单内）。
+- **窗口尺寸服从工作区**（DIP）：高 DPI 屏（如 200% 缩放的 4K）逻辑桌面
+  可能只 960×540，固定 1480×940 会超屏把控件顶出可见区——窗口与最小
+  尺寸都按 `screen.workAreaSize` 收窄并居中。
+- 浏览器预览兜底（规范 §9.6）：`app.js` 桥缺失时用惰性桩渲染页面
+  （缩放显示"—"），渲染层目录 `python -m http.server` 即可做视觉验收。
+  已知环境差异：IAB/合成鼠标点击会被 `-webkit-app-region: drag` 区吞掉
+  （真实用户点击不受影响）——自动化验收用页面内派发点击。
+- **preload 桥的命名陷阱**（2026-10-09 实战）：`contextBridge.exposeInMainWorld`
+  定义的 `window.api` 是**不可配置的全局属性**，渲染层再写
+  `const api = ...` 会触发早期 SyntaxError（**整个 app.js 解析失败，
+  所有按钮一起失效**，浏览器预览因无该属性反而正常）。补预览桩必须
+  走 `if (!window.api) { window.api = {...} }`，绝不声明同名标识符。
+
 ---
 
 ## 7. 配置外置（阈值全部离开代码）

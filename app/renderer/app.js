@@ -1,7 +1,39 @@
 'use strict';
-/* global api */ // preload 注入
+/* 全局 api：preload 经 contextBridge 注入（属性不可配置，**不能再以
+   const/let 声明同名标识符**——严格模式下与既存全局属性冲突会整脚本
+   语法错误，所有按钮一起失效，2026-10-09 实测踩过）。
+   纯浏览器打开（视觉验收/预览）时补一个惰性桩：页面照常渲染，
+   缩放显示「—」、窗口三键无操作——桥缺失是预期现象（规范 §9.6）。 */
+if (!window.api) {
+  window.api = {
+    selectSource: async () => null,
+    runDetection: async () => ({ ok: false, error: '预览模式（无引擎桥）' }),
+    runDbOp: async () => ({ ok: false, error: '预览模式（无引擎桥）' }),
+    stopDetection: async () => false,
+    readResults: async () => null,
+    openPath: async () => '',
+    onProgress: () => {},
+    mediaUrl: (p) => 'media:///' + String(p).replace(/\\/g, '/'),
+    readTextFile: async () => ({ ok: false, error: '预览模式（无引擎桥）' }),
+    writeTextFile: async () => ({ ok: false, error: '预览模式（无引擎桥）' }),
+    saveConfigPath: async () => null,
+    windowAction: async () => false,
+    getWindowState: async () => ({ maximized: false }),
+    onWindowState: () => {},
+    getZoom: async () => null,
+    setZoom: async () => null,
+    getZoomPresets: () => [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4],
+  };
+}
 
 const $ = (sel) => document.querySelector(sel);
+
+/* 读主题 CSS 变量：canvas 的 fillStyle 不支持 var()，切换主题时
+   由 initThemeToggle 派发的 resize 事件触发重绘，重新取值 */
+function cssVar(name, fallback) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
 const state = {
   source: null, results: null, outdir: null, assets: new Map(),
   detail: null, running: false,
@@ -396,7 +428,7 @@ function buildViewer({ imgA, imgB = null, clusters, gap = 24 }) {
     canvas.width = W * dpr; canvas.height = H * dpr;
     canvas.style.width = W + "px"; canvas.style.height = H + "px";
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#0b0e14";
+    ctx.fillStyle = cssVar("--viewer-bg", "#0b0e14");
     ctx.fillRect(0, 0, W, H);
     ctx.save();
     ctx.translate(panX, panY);
@@ -454,7 +486,7 @@ function buildViewer({ imgA, imgB = null, clusters, gap = 24 }) {
     });
     ctx.restore();
 
-    ctx.fillStyle = "rgba(139,160,191,.85)";
+    ctx.fillStyle = cssVar("--muted", "rgba(139,160,191,.85)");
     ctx.font = "12px sans-serif";
     ctx.fillText(single ? "图内复用总览（同色选区 + 同色连线 = 同一复用簇）"
                         : "图 A（源）", panX + 8, panY + 16);
@@ -993,6 +1025,88 @@ $("#btn-config-save").onclick = async () => {
 
 applyDefaults();
 loadConfigToEditor();
+
+/* ---------------------------------------------------------------- 窗口外观（缩放 / 主题 / 三键）
+   无边框窗口后顶栏兼任标题栏（拖拽在 CSS，-webkit-app-region）。本段只接线：
+   缩放下拉（预设档，读实际值不撒谎）、主题切换（midnight/daylight，localStorage
+   首帧引导在 index.html）、窗口三键（闭集合动作经 IPC 回主进程）。 */
+
+function zoomLabel(z) { return Math.round(z * 100) + '%'; }
+
+(function initZoomMenu() {
+  const btn = $("#zoom-btn");
+  const list = $("#zoom-list");
+  const root = $("#zoom-menu");
+  const presets = api.getZoomPresets ? api.getZoomPresets() : [1];
+  let open = false;
+  let current = null;
+
+  list.innerHTML = presets.map((p) =>
+    `<button type="button" role="option" class="pop-menu__item" data-zoom="${p}" aria-selected="false">${zoomLabel(p)}</button>`
+  ).join("");
+
+  function render() {
+    btn.textContent = current === null ? "—" : zoomLabel(current);
+    list.querySelectorAll(".pop-menu__item").forEach((it) => {
+      const on = current !== null && Math.abs(parseFloat(it.dataset.zoom) - current) < 1e-6;
+      it.classList.toggle("on", on);
+      it.setAttribute("aria-selected", on ? "true" : "false");
+    });
+  }
+  async function refresh() {
+    try { current = await api.getZoom(); } catch { current = null; }
+    render();
+  }
+  function setOpen(v) {
+    open = v;
+    list.hidden = !v;
+    btn.setAttribute("aria-expanded", v ? "true" : "false");
+    if (v) refresh();   // 每次打开如实读 webContents 实际值（Ctrl+滚轮改过也不撒谎）
+  }
+  btn.addEventListener("click", (e) => { e.stopPropagation(); setOpen(!open); });
+  list.addEventListener("click", async (e) => {
+    const it = e.target.closest(".pop-menu__item");
+    if (!it) return;
+    try { current = await api.setZoom(parseFloat(it.dataset.zoom)); } catch { /* 桥断静默 */ }
+    render();
+    setOpen(false);
+  });
+  document.addEventListener("click", (e) => { if (open && !root.contains(e.target)) setOpen(false); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && open) setOpen(false); });
+  refresh();
+})();
+
+(function initThemeToggle() {
+  const btn = $("#theme-btn");
+  function apply(t) {
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem("cc_theme", t); } catch { /* 隐私模式等，忽略 */ }
+    btn.title = t === "daylight" ? "切换到午夜主题" : "切换到晴空主题";
+    window.dispatchEvent(new Event("resize"));   // viewer 画布按新底重绘
+  }
+  apply(document.documentElement.dataset.theme === "daylight" ? "daylight" : "midnight");
+  btn.addEventListener("click", () =>
+    apply(document.documentElement.dataset.theme === "daylight" ? "midnight" : "daylight"));
+})();
+
+(function initWindowButtons() {
+  const maxBtn = $("#win-max");
+  const maxIcon = $("#win-max-icon");
+  const MAX_SVG = '<rect x="3.5" y="3.5" width="9" height="9" rx="1.6"/>';
+  const RESTORE_SVG = '<rect x="5" y="3" width="8" height="8" rx="1.4"/>' +
+    '<path d="M11 11.6v0.4a1.6 1.6 0 0 1-1.6 1.6H4.6A1.6 1.6 0 0 1 3 12V7.6A1.6 1.6 0 0 1 4.6 6H5"/>';
+  function setMaximized(on) {
+    maxIcon.innerHTML = on ? RESTORE_SVG : MAX_SVG;
+    const label = on ? "向下还原" : "最大化";
+    maxBtn.title = label;
+    maxBtn.setAttribute("aria-label", label);
+  }
+  $("#win-min").addEventListener("click", () => void api.windowAction("minimize"));
+  maxBtn.addEventListener("click", () => void api.windowAction("toggle-maximize"));
+  $("#win-close").addEventListener("click", () => void api.windowAction("close"));
+  api.getWindowState().then((s) => setMaximized(!!(s && s.maximized))).catch(() => {});
+  api.onWindowState((s) => setMaximized(!!(s && s.maximized)));   // 双击标题栏也跟手
+})();
 
 /* ---------------------------------------------------------------- 侧栏拖拽调宽 */
 
