@@ -1,0 +1,29 @@
+# CopyCatch 可选依赖 —— 缺失时对应能力降级，不影响引擎启动与主检测流程
+#
+# 安装：pip install -r requirements.txt -r requirements-optional.txt
+# 只装其中一部分也可以，引擎对每一项都做了惰性 import + 降级路径。
+
+# 特征库 ANN 检索。缺失时退化为 numpy 分块暴力（同一接口，实测摘要逐位一致）。
+faiss-cpu==1.15.1
+
+# C2PA 内容凭证解析与验签。缺失时 c2pa_manifest 降级为"未验签"（置信 0.5）。
+# 精确钉版：0.39.2 有实测坑——签名链只带 leaf+intermediate（带 root 报 self-signed）、
+# 自签证书须 EKU emailProtection 关键扩展 + KeyUsage + SKI/AKI、Builder 的 Context 要带
+# trust.user_anchors（字符串 PEM，不是列表）、manifest 动作用
+# assertions:[{label:"c2pa.actions",data:{actions:[{action:"digitalSourceType"}]}}]
+# （actionType 不认）、SDK 默认 verify.remote_manifest_fetch=true 会联网（引擎已关）。
+c2pa-python==0.39.2
+
+# 像素层 AI 鉴定（可插拔 ONNX 模型）。模型权重不随包分发，需自备
+# models/<名>/manifest.json + <模型>.onnx；没有模型时该层静默返回 None。
+# 打包默认 excludes（CC_SPEC_ORT=1 才带，约 +36 MB）。
+onnxruntime==1.29.0
+
+# MCP server（copycatch_mcp.py）。未安装时 MCP 路径不可用，CLI 桥（agent/cc_agent.py）
+# 仍可完整使用——skill 的 scripts/ 走的就是 CLI 桥。
+mcp>=1.2
+
+# GPU 精确 KNN：仅 python 直跑（--device auto/cuda）时需要；三个 PyInstaller spec
+# 均 excludes torch，随包 exe 永远走 CPU 精确 numpy GEMM。
+# 已知限制：GPU 与 CPU 路径在恰好压线的边界簇上结果可能不同（同路径重复运行逐位一致）。
+# torch==2.11.0   # 按本机 CUDA 版本自选

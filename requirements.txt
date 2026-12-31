@@ -1,0 +1,20 @@
+# CopyCatch 检测引擎 —— 运行时必需依赖
+#
+# Python >= 3.11（cc_config.py 用标准库 tomllib 读 TOML 配置）
+#
+# 版本取自 2026-12-28 的开发/打包环境实测（site-packages 与 dist_onedir 内的 dist-info）。
+# 引擎本体只用标准库 + 下列四个包。
+#
+# 注意：agent/ 下的桥（cc_agent.py / cc_report.py）与 copycatch_mcp.py 的核心逻辑
+# 只用标准库，不依赖本清单——目标机器只要有 Python >= 3.8 和已安装的 CopyCatch
+# （引擎 exe 或本仓库源码）即可运行 skill。
+
+numpy==2.5.2
+
+# 无 GUI 的服务器/容器环境可换成同版本的 opencv-python-headless
+opencv-python==5.0.0.93
+
+Pillow==12.3.0
+
+# PDF 抽图与文档内嵌件原始字节回读（引擎内以 `import fitz` 惰性导入）
+PyMuPDF==1.28.2

@@ -210,28 +210,6 @@ def _mask_filter(kp, keep: np.ndarray):
     return sel
 
 
-def local_for_pair(img_bgr: np.ndarray, cfg: dict,
-                   mi: dict | None = None):
-    """图间比对前置门：best_channel + 扩展掩膜，返回 (ch, mask_u8)。
-    掩膜同时传给 sd.sift_match（关键点级过滤）与 structure_correlations
-    （exclude）——图间路径自此与图内同吃掩膜（规格硬约束）。
-    掩膜后关键点 < features.min_pair_kp 视为无可验特征 → None。"""
-    f = cfg["features"]
-    if mi is None:
-        mi = natural_mask(img_bgr, None, cfg)
-    if mi["low_info"]:
-        return None
-    sift = cv2.SIFT_create(nfeatures=f["sift_pair_nfeatures"],
-                           contrastThreshold=f["sift_pair_contrast"],
-                           edgeThreshold=f["sift_pair_edge"])
-    ch = sd.best_channel(img_bgr)
-    mask_u8 = np.where(mi["keep"], np.uint8(255), np.uint8(0))
-    kp, _de = sift.detectAndCompute(ch, mask_u8)
-    if kp is None or len(kp) < f["min_pair_kp"]:
-        return None
-    return ch, mask_u8
-
-
 def local_for_index(img_bgr: np.ndarray, alpha: np.ndarray | None,
                     cfg: dict, mirror: bool = False, mi: dict | None = None):
     """入库/查询侧局部特征：通道 × {direct[, mirror]} 掩膜过滤 + 按响应截断
@@ -301,6 +279,7 @@ class _PairBundle:
         self._up = up
         self._lock = threading.Lock()
         self._chans: dict[str, dict] = {}
+        self._chlocks: dict[str, threading.Lock] = {}   # 逐通道检测串行化
         self.nbytes = 0
         h, w = img_bgr.shape[:2]
         if up > 1:
@@ -318,37 +297,50 @@ class _PairBundle:
                      "G": img_up[:, :, 1], "R": img_up[:, :, 2]}
         self._mask = mask_up
 
-    def channel(self, name: str) -> dict:
+    def _channel_lock(self, name: str) -> threading.Lock:
         with self._lock:
-            if name in self._chans:
-                return self._chans[name]
-        # 磁盘层（同输入必同输出的确定性产物；调参重跑秒级的关键）
-        disk, ns = self._cache.disk, self._cache.ns
-        if disk is not None and self._fkey and ns:
-            d = disk.load(self._fkey, "pairch", f"{ns}|up{self._up}|{name}")
-            if d is not None:
-                feats = {v: (d[f"pts|{v}"], d[f"desc|{v}"])
-                         for v in ("direct", "mirror_h", "mirror_v")}
-                with self._lock:
-                    if name not in self._chans:
-                        self._chans[name] = feats
-                        self._cache._account(self, feats)
-                return self._chans[name]
-        feats = sd.pair_detect(self._chs[name], self._mask)
-        if disk is not None and self._fkey and ns:
-            disk.save(self._fkey, "pairch", f"{ns}|up{self._up}|{name}",
-                      **{f"pts|{v}": feats[v][0] for v in feats},
-                      **{f"desc|{v}": feats[v][1] for v in feats})
+            lk = self._chlocks.get(name)
+            if lk is None:
+                lk = self._chlocks[name] = threading.Lock()
+            return lk
+
+    def _publish(self, name: str, feats: dict) -> dict:
         with self._lock:
             if name not in self._chans:
                 self._chans[name] = feats
                 self._cache._account(self, feats)
-        return self._chans[name]
+            return self._chans[name]
+
+    def channel(self, name: str) -> dict:
+        with self._lock:
+            if name in self._chans:
+                return self._chans[name]
+        # 同一通道的检测串行化（逐通道锁 + 双重检查）。旧实现查完缓存即放锁，
+        # 多个图对线程同时请求同一图的同一通道会各算一遍 SIFT（12 图的图间
+        # 阶段实测执行 65 次通道检测、只需 48 次）；不同通道仍并发。
+        with self._channel_lock(name):
+            with self._lock:
+                if name in self._chans:
+                    return self._chans[name]
+            # 磁盘层（同输入必同输出的确定性产物；调参重跑秒级的关键）
+            disk, ns = self._cache.disk, self._cache.ns
+            if disk is not None and self._fkey and ns:
+                d = disk.load(self._fkey, "pairch", f"{ns}|up{self._up}|{name}")
+                if d is not None:
+                    feats = {v: (d[f"pts|{v}"], d[f"desc|{v}"])
+                             for v in ("direct", "mirror_h", "mirror_v")}
+                    return self._publish(name, feats)
+            feats = sd.pair_detect(self._chs[name], self._mask)
+            if disk is not None and self._fkey and ns:
+                disk.save(self._fkey, "pairch", f"{ns}|up{self._up}|{name}",
+                          **{f"pts|{v}": feats[v][0] for v in feats},
+                          **{f"desc|{v}": feats[v][1] for v in feats})
+            return self._publish(name, feats)
 
 
 class PairFeatureCache:
-    """图间终验的 per-image SIFT 缓存（键=媒体路径）。字节预算 LRU；
-    超预算淘汰最久未用的整束（在途引用不受影响，只是下次重算）。
+    """图间终验的 per-image SIFT 缓存（键=媒体路径 × 升采样倍率）。字节预算
+    LRU；超预算淘汰最久未用的整束（在途引用不受影响，只是下次重算）。
     disk/ns：可选磁盘层（cc_diskcache），fkey=媒体文件字节 sha。"""
 
     def __init__(self, budget_bytes: int, disk=None, ns: str = ""):
@@ -362,14 +354,19 @@ class PairFeatureCache:
     def bundle(self, key: str, img_bgr: np.ndarray,
                mask_u8: np.ndarray | None, up: int = 1,
                fkey: str | None = None) -> _PairBundle:
+        # 键必须含升采样倍率：同一张图会以两种坐标系被取用——前置门与大图对
+        # 用 1x，双侧 <0.4MP 的小图对用 2x（T26/T27）。只按路径取束会让小图对
+        # 复用 1x 特征：几何在 1x 系拟合、却被拿到 2x 图上验证，带平移的小图
+        # 对实测 NCC≈0 被判 rejected（图间与库检索同病）。
+        k = f"{key}|up{up}"
         with self._lock:
-            hit = self._d.get(key)
+            hit = self._d.get(k)
             if hit is not None:
-                self._d.move_to_end(key)
+                self._d.move_to_end(k)
                 return hit
         b = _PairBundle(self, img_bgr, mask_u8, up, fkey)
         with self._lock:
-            self._d[key] = b
+            self._d[k] = b
             self._evict()
         return b
 

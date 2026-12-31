@@ -179,6 +179,10 @@ def make_intra_match(asset_side, pair, ncc_thr, rank_offset=0.05,
         level = REJECTED
         reason += "（算法内部未判 verified，防御性降级）"
     frac = pair.get("dup_area_frac_of_image")
+    extra = dict(cluster=pair.get("cluster"), channel=pair.get("channel"))
+    if pair.get("merged_from"):
+        # 同迁移簇合并（selfdup_detect.merge_shift_clusters）：被并入成员明细
+        extra["merged_from"] = pair["merged_from"]
     m = make_match(
         "intra", asset_side, asset_side, model=pair["model"],
         variant=pair["variant"], matrix=pair["matrix"], inliers=pair["inliers"],
@@ -188,7 +192,7 @@ def make_intra_match(asset_side, pair, ncc_thr, rank_offset=0.05,
         region_grown=pair.get("region_grown"),
         matches_sample=pair.get("matches_sample"),
         result_id=result_id,
-        extra=dict(cluster=pair.get("cluster"), channel=pair.get("channel")))
+        extra=extra)
     set_verdict(m, level, reason)
     return m
 

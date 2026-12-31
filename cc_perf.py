@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sys
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -161,6 +162,18 @@ def pixels(path) -> tuple | None:
     return item
 
 
+def put_pixels(path, item: tuple | None) -> None:
+    """回填像素缓存：item=(bgr, alpha|None)。未 configure 时 no-op。
+
+    供"内存里刚有解码结果/刚生成媒体副本"的调用方使用（P1-B 抽图趟）：
+    媒体 PNG 由内存图无损编码而来，直接回填后，掩膜/特征/图内检测/取证
+    各趟按同一路径取图时不再重复解码（32MP 媒体副本解码实测 ~0.31s/张）。
+    与 pixels() 命中返回的语义一致；调用方不得在回填后原地修改 item。"""
+    if _pixels is None or item is None:
+        return
+    _pixels.put(path, item)
+
+
 # ---------------------------------------------------------------- 线程映射
 
 def map_lim(fn, items, workers: int, chunk_hint: int = 1):
@@ -177,3 +190,156 @@ def auto_threads() -> int:
     """CPU 侧重线程数：物理核减半（超线程/大小核不增益），上限 8。
     SIFT/掩膜等 cv2 重负载在更多线程下互相争抢内存带宽。"""
     return max(1, min(8, (os.cpu_count() or 4) // 2))
+
+# ---------------------------------------------------------------- 内存自适应档位
+# 32MP 并发 SIFT 是内存峰值来源（8 线程 × cv2 默认 28 线程实测峰值 33GB，
+# 已实测到 OpenCV 分配失败）。按物理/提交内存选档：16–32GB 机器自动降级；
+# high 档与改动前完全一致（sift=auto、不调用 cv2.setNumThreads）。
+# 档位表 profile -> (sift_threads, cv_threads)：sift None=auto，cv 0=不调用。
+_MEM_PROFILES: dict[str, tuple[int | None, int]] = {
+    "high": (None, 0),
+    "mid": (4, 8),
+    "low": (2, 8),
+    "tiny": (2, 4),
+}
+_GB = float(1 << 30)
+
+
+def _memory_status() -> dict | None:
+    """物理/提交内存（GB），供 memory_profile 分档。
+
+    Windows：GlobalMemoryStatusEx（ullTotalPageFile / ullAvailPageFile 即
+    系统提交上限/可用提交——物理+页面文件）。
+    macOS：sysctl hw.memsize + vm_stat（free/speculative/inactive/purgeable
+    加 file-backed 页合计近似"可用"——inactive/file-backed 在压力下均可
+    回收，只算 free 会严重低估；无提交上限概念，commit 档位用物理内存近似
+    ——macOS 无页面文件，提交承诺与物理内存事实上同义）。
+    其余平台 / 调用失败返回 None（由 memory_profile 退化处理）。
+    不依赖 psutil（发行包不含第三方依赖）。"""
+    if sys.platform == "darwin":
+        try:
+            import subprocess
+
+            total = int(subprocess.check_output(
+                ["sysctl", "-n", "hw.memsize"], text=True).strip())
+            page = os.sysconf("SC_PAGE_SIZE")
+            avail = 0
+            for line in subprocess.check_output(
+                    ["vm_stat"], text=True).splitlines():
+                key, _, val = line.partition(":")
+                if key.strip() in ("Pages free", "Pages speculative",
+                                   "Pages inactive", "Pages purgeable",
+                                   "File-backed pages"):
+                    digits = "".join(ch for ch in val if ch.isdigit())
+                    avail += int(digits or 0) * page
+            return dict(
+                total_phys_gb=round(total / _GB, 2),
+                avail_phys_gb=round(avail / _GB, 2),
+                total_commit_gb=round(total / _GB, 2),
+                avail_commit_gb=round(avail / _GB, 2))
+        except Exception:  # noqa: BLE001  sysctl/vm_stat 不可用时退化
+            return None
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", wintypes.DWORD),
+                ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = _MemoryStatusEx()
+        st.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None
+        return dict(
+            total_phys_gb=round(st.ullTotalPhys / _GB, 2),
+            avail_phys_gb=round(st.ullAvailPhys / _GB, 2),
+            total_commit_gb=round(st.ullTotalPageFile / _GB, 2),
+            avail_commit_gb=round(st.ullAvailPageFile / _GB, 2))
+    except Exception:  # noqa: BLE001  ctypes/API 不可用时退化
+        return None
+
+
+def _env_int(name: str) -> int | None:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(float(raw))
+    except ValueError:
+        return None
+
+
+def memory_profile(profile: str = "auto") -> dict:
+    """选择 SIFT/cv2 内存档位（P0：32MP 并发 SIFT 峰值 33GB 的自适应保护）。
+
+    优先级：CC_MEM_PROFILE 环境变量 > profile 参数（=配置 perf.mem_profile）
+    > 按内存自动判定。档位：
+      high —— 总物理 ≥48GB 且可用提交 ≥18GB：sift=auto、cv2 默认（=改动前行为）
+      mid  —— 可用提交 ≥22GB 或总物理 ≥32GB：sift=4、cv2=8
+      low  —— 可用提交 ≥10GB：sift=2、cv2=8
+      tiny —— 其余：sift=2、cv2=4
+    测试覆盖：CC_SIFT_THREADS / CC_CV_THREADS 直接指定线程数（优先于档位表；
+    high 档下 cv=0 表示不调用 setNumThreads，保持 OpenCV 默认）。
+    返回 JSON 安全 dict，供 results.stats.mem_profile 记录与启动日志 emit。"""
+    auto_sift = auto_threads()
+    st = _memory_status()
+    total_phys = st["total_phys_gb"] if st else None
+    avail_phys = st["avail_phys_gb"] if st else None
+    avail_commit = st["avail_commit_gb"] if st else None
+
+    env_profile = (os.environ.get("CC_MEM_PROFILE") or "").strip().lower()
+    cfg_profile = str(profile or "auto").strip().lower()
+    if env_profile in _MEM_PROFILES:
+        name, source = env_profile, "env"
+        reason = f"环境变量 CC_MEM_PROFILE={env_profile} 强制"
+    elif cfg_profile in _MEM_PROFILES:
+        name, source = cfg_profile, "config"
+        reason = f"配置 perf.mem_profile={cfg_profile} 强制"
+    elif st is None:
+        name, source = "high", "fallback"
+        reason = "内存状态不可用，保持默认线程（high）"
+    else:
+        source = "auto"
+        if total_phys >= 48 and avail_commit >= 18:
+            name = "high"
+            reason = f"总物理 {total_phys}GB≥48 且可用提交 {avail_commit}GB≥18"
+        elif avail_commit >= 22 or total_phys >= 32:
+            name = "mid"
+            reason = f"可用提交 {avail_commit}GB≥22 或总物理 {total_phys}GB≥32"
+        elif avail_commit >= 10:
+            name = "low"
+            reason = f"可用提交 {avail_commit}GB≥10"
+        else:
+            name = "tiny"
+            reason = f"可用提交 {avail_commit}GB<10（极低内存）"
+
+    sift_hint, cv_hint = _MEM_PROFILES[name]
+    sift = auto_sift if sift_hint is None else sift_hint
+    cv = cv_hint
+    env_sift = _env_int("CC_SIFT_THREADS")
+    if env_sift is not None:
+        sift = max(1, env_sift)
+        reason += f"；CC_SIFT_THREADS={sift}"
+    env_cv = _env_int("CC_CV_THREADS")
+    if env_cv is not None:
+        cv = max(0, env_cv)
+        reason += f"；CC_CV_THREADS={cv}"
+    return dict(
+        name=name, profile=name,
+        sift_threads=int(sift), cv_threads=int(cv),
+        auto_sift_threads=int(auto_sift),
+        total_phys_gb=total_phys, avail_phys_gb=avail_phys,
+        avail_commit_gb=avail_commit,
+        source=source, reason=reason)

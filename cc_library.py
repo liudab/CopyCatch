@@ -540,10 +540,22 @@ class Library:
         # ③ map：逐来源并行 ANN → 按全局 image_id 合并计票。
         #    每票 = 一个查询特征（(查询特征, 图) 对去重——与旧版"每特征
         #    一票"语义一致，防单特征多向量灌票）
+        nq_all = int(qmat.shape[0])
+
         def _one(source: Source):
+            # 投票段向量化（P1-E）：旧版每个分片做
+            #   np.stack([qidx, imgid], axis=1) → np.unique(axis=0)（二维 lexsort）
+            #   → np.unique(imgid, return_counts) 的逐图 Python 循环。
+            # 新版把 (查询特征, 图) 对编码成一维复合键 qidx*stride+imgid 做
+            # np.unique（一维排序），再 np.unique(..., return_counts) 逐图计数：
+            # 集合与计数语义逐位一致（每查询特征对每图最多 1 票），去掉二维
+            # 去重排序；对源/分片数量大的库可线性扩展。image_id 全局唯一且
+            # 非负（manifest 顺序分配），stride=int(max)+1 保证键单射；
+            # qidx*stride 在 int64 范围内（nq 通常 ≤1e5、image_id ≤1e7）。
             votes: dict[int, int] = {}
-            if qmat.shape[0] == 0:
+            if nq_all == 0:
                 return votes
+            qall = np.arange(nq_all, dtype=np.int64)
             for sh in source.shards:
                 if sh.count == 0:
                     continue
@@ -551,10 +563,12 @@ class Library:
                 ok = d >= cos_thr
                 if not ok.any():
                     continue
-                qidx = np.broadcast_to(np.arange(qmat.shape[0])[:, None],
-                                       i.shape)[ok]
-                pairs = np.unique(np.stack([qidx, i[ok]], axis=1), axis=0)
-                for imgid, cnt in zip(*np.unique(pairs[:, 1], return_counts=True)):
+                iid_ok = i[ok].astype(np.int64, copy=False)
+                qidx = np.broadcast_to(qall[:, None], i.shape)[ok]
+                stride = int(iid_ok.max()) + 1
+                uniq = np.unique(qidx * stride + iid_ok)
+                imgids, counts = np.unique(uniq % stride, return_counts=True)
+                for imgid, cnt in zip(imgids.tolist(), counts.tolist()):
                     votes[int(imgid)] = votes.get(int(imgid), 0) + int(cnt)
             return votes
         all_votes: dict[int, int] = {}
@@ -562,6 +576,7 @@ class Library:
             for votes in ex.map(_one, list(self.sources.values())):
                 for iid, nv in votes.items():
                     all_votes[iid] = all_votes.get(iid, 0) + nv
+        # 候选排序/tie 语义保持：票数降序；同票按 image_id 降序（reverse=True）。
         scored = sorted(((nv, iid) for iid, nv in all_votes.items()), reverse=True)
         ann_ms = round((time.perf_counter() - t0) * 1000)
         for nv, iid in scored[:top_k * 2]:
@@ -650,7 +665,8 @@ class Library:
                         region_grown=payload["region_grown"],
                         matches_sample=payload["matches_sample"],
                         self_hit=(im["sha256"] == sha),
-                        ncc_thr=ncc_thr, rank_offset=rank_offset)
+                        ncc_thr=ncc_thr, rank_offset=rank_offset,
+                        extra={"verify_path": payload.get("verify_path", "")})
                     if match["verdict"]["level"] == ccm.VERIFIED:
                         built.append(("v", match))
                         produced = True
@@ -691,12 +707,12 @@ class Library:
                         votes=cand["votes"],
                         poly_a=[[float(v[0]), float(v[1])] for v in pa],
                         poly_b=[[float(v[0]), float(v[1])] for v in pb],
-                        overlap_frac_a=round(
+                        overlap_frac_a=round(float(
                             abs(pa[:, 0].max()-pa[:, 0].min())
-                            * abs(pa[:, 1].max()-pa[:, 1].min()) / wa, 4),
-                        overlap_frac_b=round(
+                            * abs(pa[:, 1].max()-pa[:, 1].min()) / wa), 4),
+                        overlap_frac_b=round(float(
                             abs(pb[:, 0].max()-pb[:, 0].min())
-                            * abs(pb[:, 1].max()-pb[:, 1].min()) / wb, 4),
+                            * abs(pb[:, 1].max()-pb[:, 1].min()) / wb), 4),
                         region_grown=False,
                         matches_sample=[],
                         self_hit=(im["sha256"] == sha),
@@ -886,7 +902,7 @@ def main():
                  "--db-verify / --query")
     if out is not None and args.json_out:
         Path(args.json_out).write_text(
-            json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+            json.dumps(out, ensure_ascii=False), encoding="utf-8")
 
 
 if __name__ == "__main__":

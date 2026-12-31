@@ -7,13 +7,20 @@ CopyCatch 检测引擎（GUI 后端）
 docx/pptx/xlsx/pdf；旧格式 doc/ppt/xls 尽力抽取内嵌 JPEG/PNG 流）。
 输出：<outdir>/results.json + media/（抽取图与取证可视化 PNG）。
 
-三类检测（--modes intra,simil,forensic，默认全开）：
+三类检测 + 数据核查（--modes intra,simil,forensic,excel，默认全开）：
   intra   图片内部重复视野（复用 selfdup_detect.detect_whole 全套管线）
   simil   图片间相似/同源（文件内两两 + 跨文件；dHash 预筛 + SIFT 验证）
   forensic 取证标记：PS/编辑痕迹（EXIF/XMP 元数据、ELA、噪声残差一致性、
-          JPEG 重压缩曲线）、AI 生成/修改嫌疑（频域周期峰、元数据生成器标签、
-          C2PA 清单），输出 flags 分类 + 置信度 + 证据图。AI 深度模型接口已
-          预留（models/ 目录放置权重即自动启用），缺省启发式。
+          JPEG 重压缩曲线）、AI 生成证据三层——① 标识层：C2PA 内容凭证解析验签
+          （OpenAI/Adobe/Google/Meta/微软出图自带）、国标 GB 45438 AIGC 隐式标识
+          （国内平台）、A1111/ComfyUI 参数块、生成器名；② 水印层：SDXL 系隐形
+          水印（抗裁剪搜索）；③ 像素层：可插拔 ONNX 模型（models/<名>/manifest.json，
+          不内置）——汇总为每图 ai_verdict（confirmed/declared/likely/suspect/none），
+          输出 flags + 置信度 + 证据图。文档（docx/pptx/xlsx/pdf）内嵌图也查原始
+          字节。全程离线：不上传、不拉远程清单、不查 OCSP。
+  excel   数据核查（Excel 数值痕迹）：随机数/公式套用、偏移参数、末位数字与精度；
+          只对 xlsx/xlsm/csv 生效，结果写 excel_checks 段（口径见
+          docs/数据核查设计.md：只查偏移参数，不检测数据之间的计算关系）。
 
 进度协议：stdout 逐行 JSON（{"stage","progress","message"}），结果走
 results.json；引擎被 Electron spawn，不依赖任何 GUI。
@@ -22,7 +29,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 import json
 import os
 import re
@@ -43,15 +49,36 @@ import cc_config as ccc      # noqa: E402  配置外置（阈值全部离开代�
 import cc_features as ccf    # noqa: E402  分层特征（两模式共享实现）
 import cc_perf as ccp        # noqa: E402  性能基础设施（缓存/线程/设备）
 import cc_diskcache as ccd   # noqa: E402  磁盘特征缓存（调参重跑秒级）
+import cc_forensic_ids as cfi  # noqa: E402  生成标识/凭证（C2PA、国标 AIGC、参数块）
+import cc_forensic_wm as cfw   # noqa: E402  SDXL 系隐形水印（抗裁剪搜索）
+import cc_forensic_ai as cfa   # noqa: E402  像素模型可插拔后端（不内置模型）
+import cc_excel_forensics as cfx  # noqa: E402  数据核查（Excel 数值痕迹；口径=偏移参数）
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif",
             ".tiff", ".jfif"}
-ZIP_DOC_EXTS = {".docx": "word/media", ".pptx": "ppt/media", ".xlsx": "xl/media"}
+ZIP_DOC_EXTS = {".docx": "word/media", ".pptx": "ppt/media", ".xlsx": "xl/media",
+                ".xlsm": "xl/media"}
 
 
 def emit(stage: str, progress: float, message: str = ""):
     print(json.dumps({"stage": stage, "progress": round(progress, 4),
                       "message": message}, ensure_ascii=False), flush=True)
+
+
+def _json_default(o):
+    """numpy 标量/数组的兜底序列化（json.dumps 的 default=）。
+
+    起因：库检索粗扫候选层曾把 `round(np.float32, 4)` 直接写进结果，json.dumps
+    抛 "Object of type float32 is not JSON serializable"（cc_library 已按根因
+    改成 float(...)）。这里再加一层兜底，避免同类数值泄漏把整次运行带崩——
+    只影响"原本会崩"的值，不改变任何已能正常序列化的输出字节。
+    """
+    shape = getattr(o, "shape", None)
+    if shape == () and hasattr(o, "item"):
+        return o.item()
+    if hasattr(o, "tolist"):
+        return o.tolist()
+    raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
 
 
 # ---------------------------------------------------------------- 文件枚举与抽图
@@ -74,7 +101,10 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
                    locator: dict | None = None) -> dict | None:
         h, w = img.shape[:2]
         stem = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", src.stem)[:40]
-        png_name = f"{stem}__{idx:03d}_{re.sub(r'[^\\w\u4e00-\u9fff.-]+', '_', name)[:40]}.png"
+        # 媒体副本名：<源名>__<序号>_<内嵌图名>.png。原正则写成 r'[^\\w…]'（raw 串里
+        # 双反斜杠 = 字面反斜杠 + w），把文件名里的字母数字全剥掉，副本名成了
+        # "__000__._.png"；2026-12-28 修正（只影响副本文件名，不影响任何摘要/缓存键）
+        png_name = f"{stem}__{idx:03d}_{re.sub(r'[^\w\u4e00-\u9fff.-]+', '_', name)[:40]}.png"
         png_path = media_dir / png_name
         # 保留 alpha 写 PNG：RGBA 原图的排除掩码依赖 alpha（丢掉会使掩码漂移、
         # 特征集改变，曾致 DAPI 真簇被巨簇吸收）
@@ -85,6 +115,11 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
             ok, buf = cv2.imencode(".png", img)
         if ok:
             Path(png_path).write_bytes(buf.tobytes())
+            # P1-B：媒体副本刚由内存图（无损 PNG）编码而来，直接把 (img, alpha)
+            # 回填像素缓存——掩膜/特征/图内检测/取证各趟随后按媒体路径取图时
+            # 命中缓存，省一次重复解码（32MP 实测 ~0.31s/张；未 configure 时
+            # put_pixels 为 no-op，行为与改动前一致）。
+            ccp.put_pixels(str(png_path), (img, alpha))
         else:
             return None
         md5 = hashlib.sha256(img.tobytes()).hexdigest()
@@ -115,7 +150,8 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
         return records
 
     if ext in ZIP_DOC_EXTS:
-        kind = {".docx": "Word", ".pptx": "PowerPoint", ".xlsx": "Excel"}[ext]
+        kind = {".docx": "Word", ".pptx": "PowerPoint", ".xlsx": "Excel",
+                ".xlsm": "Excel"}[ext]
         try:
             with zipfile.ZipFile(src) as z:
                 names = [n for n in z.namelist()
@@ -133,6 +169,8 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
                                      locator=ccm.make_locator(str(src), kind,
                                                               media_name=n))
                     if rec:
+                        # 凭证/标识层要读原始字节（媒体副本已重编码为 PNG）
+                        rec["raw_ref"] = {"kind": "zip", "src": str(src), "member": n}
                         records.append(rec)
         except (zipfile.BadZipFile, OSError) as e:
             emit("warn", 0, f"{kind} 抽图失败 {src.name}: {e}")
@@ -161,6 +199,8 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
                                          locator=ccm.make_locator(str(src), "PDF",
                                                                   page=pno + 1))
                         if rec:
+                            # 原始流字节（DCTDecode 即原 JPEG，EXIF/XMP 可能保留）
+                            rec["raw_ref"] = {"kind": "pdf", "src": str(src), "xref": xref}
                             records.append(rec)
                         i += 1
         except Exception as e:  # noqa: BLE001  pdf 损坏等
@@ -203,6 +243,7 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
                                  locator=ccm.make_locator(str(src), "旧版Office",
                                                           byte_span=[s, e]))
                 if rec:
+                    rec["raw_ref"] = {"kind": "span", "src": str(src), "span": [s, e]}
                     records.append(rec)
         except OSError as e:
             emit("warn", 0, f"旧版 Office 扫描失败 {src.name}: {e}")
@@ -211,61 +252,98 @@ def extract_images(src: Path, outdir: Path) -> list[dict]:
     return records
 
 
-# ---------------------------------------------------------------- 取证（启发式 + 模型接口）
+# ---------------------------------------------------------------- 取证（启发式 + 标识/水印 + 模型接口）
 
-_AI_PRODUCER_PAT = re.compile(
-    r"(midjourney|stable.?diffusion|dall.?e|openai|gpt-?image|sora|firefly|"
-    r"imagen|grok|flux|novelai|comfyui|automatic1111|diffus)", re.I)
-_PS_PAT = re.compile(r"(photoshop|lightroom|capture one|affinity|gimp|"
-                     r"coreldraw|paintshop|snapseed|picsart|美图)", re.I)
+# 事实类 flag（有或无，不按置信度过滤）；数值类只保留 conf≥0.3
+_CATEGORICAL = {"c2pa_manifest", "ai_generated_tag", "ps_edit_tag",          # 历史类型
+                "c2pa_valid", "c2pa_camera", "c2pa_tampered", "aigc_label",
+                "sdxl_watermark", "gen_params", "ai_model"}
+_LV = {"none": 0, "suspect": 1, "likely": 2, "declared": 3, "confirmed": 4}
 
 
-def _metadata_flags(path: Path, origin: str | None) -> list[dict]:
-    """EXIF/XMP/C2PA 元数据检查（只对原始图片文件有意义；文档抽取件跳过）。"""
-    flags = []
-    if origin is not None or not path.exists():
-        return flags
+def read_raw(rec: dict) -> bytes | None:
+    """记录对应的原始文件字节。凭证/标识只认原始字节——媒体副本已重编码为 PNG；
+    文档抽取件按 raw_ref 回读（zip 成员 / PDF xref 流 / 旧版 Office 字节区间）。
+    源文件已移走或损坏时返回 None（= 没有标识证据，不是错误）。"""
+    ref = rec.get("raw_ref")
     try:
-        raw = path.read_bytes()
-    except OSError:
-        return flags
-    head = raw[:1 << 20]
-    c2pa = (b"JUMBF" in head) or (b"c2pa" in head) or (b"urn:uuid:c2pa" in head)
-    if c2pa:
-        flags.append(dict(type="c2pa_manifest", confidence=0.9,
-                          detail="检测到 C2PA 内容凭证清单（含生成/编辑历史签名）"))
-    if raw[:2] == b"\xff\xd8":
-        try:
-            from PIL import Image
-            from PIL.ExifTags import TAGS
-            with Image.open(io.BytesIO(raw)) as im:
-                exif = im.getexif()
-                meta = {TAGS.get(k, k): v for k, v in exif.items()}
-                software = str(meta.get("Software", ""))
-                artist = str(meta.get("Artist", ""))
-                desc = str(meta.get("ImageDescription", ""))
-                blob = " | ".join([software, artist, desc])
-                xmp = b""
-                if getattr(im, "info", {}).get("xmp"):
-                    xmp = im.info["xmp"]
-                    if isinstance(xmp, str):
-                        xmp = xmp.encode("utf-8", "ignore")
-                blob_x = xmp.decode("utf-8", "ignore")[:4096]
-                all_blob = blob + " " + blob_x
-                if _AI_PRODUCER_PAT.search(all_blob):
-                    m = _AI_PRODUCER_PAT.search(all_blob).group(0)
-                    flags.append(dict(type="ai_generated_tag", confidence=0.95,
-                                      detail=f"元数据含 AI 生成器标记: {m}"))
-                if _PS_PAT.search(all_blob):
-                    m = _PS_PAT.search(all_blob).group(0)
-                    flags.append(dict(type="ps_edit_tag", confidence=0.85,
-                                      detail=f"元数据含图像编辑软件: {m}"))
-                if not software and not artist and not desc and not xmp:
-                    flags.append(dict(type="metadata_stripped", confidence=0.3,
-                                      detail="EXIF 元数据为空（常见于导出图/AI 图/刻意清洗）"))
-        except Exception:  # noqa: BLE001  Pillow 解不开就跳过
-            pass
-    return flags
+        if ref is None:
+            p = Path(rec.get("path_display_original", rec["path"]))
+            return p.read_bytes() if p.is_file() else None
+        kind = ref.get("kind")
+        if kind == "zip":
+            with zipfile.ZipFile(ref["src"]) as z:
+                return z.read(ref["member"])
+        if kind == "span":
+            s, e = ref["span"]
+            return Path(ref["src"]).read_bytes()[s:e]
+        if kind == "pdf":
+            import fitz  # PyMuPDF
+            with fitz.open(ref["src"]) as doc:
+                data = doc.xref_stream_raw(ref["xref"])
+                return bytes(data) if data else None
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+_TRUST_CACHE: dict[str, str] = {}
+_PRODUCER_CACHE: dict[str, dict] = {}
+
+
+def _identity_flags(raw: bytes | None, origin: str | None, fcfg: dict,
+                    model_dir: Path) -> tuple[list[dict], dict | None]:
+    """标识层：C2PA 凭证验签、国标 AIGC 隐式标识、出图参数块、生成器名、编辑软件。
+    raw 为空（无原始字节）时什么都不报——文档抽取件没有 EXIF 是常态，不是"被清洗"。"""
+    if raw is None:
+        return [], None
+    trust = None
+    pem = str(fcfg.get("c2pa_trust_pem") or "")
+    if pem:
+        if pem not in _TRUST_CACHE:
+            try:
+                _TRUST_CACHE[pem] = Path(pem).read_text(encoding="utf-8")
+            except OSError:
+                _TRUST_CACHE[pem] = ""
+        trust = _TRUST_CACHE[pem] or None
+    table_path = str(Path(model_dir) / "aigc_producers.json")
+    if table_path not in _PRODUCER_CACHE:
+        _PRODUCER_CACHE[table_path] = cfi.load_producer_table(table_path)
+    rep = cfi.scan_ids(raw, trust_pem=trust, use_c2pa=bool(fcfg.get("credentials", True)),
+                       producers_table=_PRODUCER_CACHE[table_path], origin=origin)
+    return rep["flags"], rep
+
+
+def ai_verdict(flags: list[dict], rep: dict | None, model: dict | None,
+               fcfg: dict) -> dict:
+    """三层证据 → 每图结论 {level, generator, ids[], basis[]}。
+    confirmed：可信 C2PA 签名且来源为 AI；declared：国标 Label=1 / SDXL 水印 /
+    参数块 / 生成器名 / 凭证声明 AI 来源；likely：Label=2 或像素模型高分；
+    suspect：Label=3 或像素模型中等；none。"""
+    level = rep["level"] if rep else "none"
+    summary = (rep or {}).get("summary") or {}
+    generator = summary.get("generator", "") if level != "none" else ""
+    ids = list(summary.get("ids") or [])
+    # basis 只列支撑结论的证据：凭证类须声明了 AI 来源（真实拍摄的凭证被改是编辑
+    # 证据，不是 AI 证据）；Label=2/3 的国标标签支撑 likely/suspect
+    basis = [f["type"] for f in flags
+             if f["type"] in ("aigc_label", "gen_params", "ai_generated_tag", "c2pa_valid")
+             or (f["type"] in ("c2pa_tampered", "c2pa_manifest")
+                 and set(f.get("source_types") or ()) & cfi.AI_SOURCE_TYPES)]
+    wm = next((f for f in flags if f["type"] == "sdxl_watermark"), None)
+    if wm is not None:
+        if _LV[level] < _LV["declared"]:
+            level = "declared"
+        generator = generator or "Stable Diffusion XL"
+        ids.append(dict(kind="sdxl_watermark", label="SDXL 隐形水印",
+                        value=f"{wm['nbits']} 位载荷误码 {wm['ber']}（{wm['mode']}）"))
+        basis.append("sdxl_watermark")
+    if model is not None:
+        lv = "likely" if model["prob"] >= float(fcfg.get("pixel_thr_high", 0.9)) else "suspect"
+        if _LV[lv] > _LV[level]:
+            level = lv
+        basis.append("ai_model")
+    return dict(level=level, generator=generator, ids=ids, basis=sorted(set(basis)))
 
 
 def _ela_analysis(img: np.ndarray, save_to: Path) -> tuple[dict, bool]:
@@ -356,20 +434,30 @@ def _jpeg_recompress(img: np.ndarray, was_jpeg: bool) -> tuple[dict, bool]:
                        if suspicious else "重压缩曲线正常"), suspicious
 
 
-def run_ai_model(img: np.ndarray, model_dir: Path) -> dict | None:
-    """预留的深度模型接口：model_dir 放置权重（如 trufor/universalfakeoff）
-    后在此接入。缺省返回 None（启发式兜底）。"""
-    if not model_dir.exists() or not any(model_dir.iterdir()):
-        return None
-    return None  # TODO: 接入模型推理
+def run_ai_model(img: np.ndarray, model_dir: Path, fcfg: dict | None = None) -> dict | None:
+    """像素鉴定：委托 cc_forensic_ai（models/<名>/manifest.json + ONNX）。无模型 /
+    未装 onnxruntime / 概率低于门槛 → None（启发式兜底，行为与无模型时一致）。"""
+    fcfg = fcfg or ccc.DEFAULTS["forensic"]
+    return cfa.run_pixel_model(img, Path(model_dir), str(fcfg.get("pixel_model") or ""),
+                               thr=float(fcfg.get("pixel_thr", 0.5)))
 
 
-def forensic_analyze(rec: dict, outdir: Path, model_dir: Path) -> dict:
-    img = _imread_any(Path(rec["path"]))
+def forensic_analyze(rec: dict, outdir: Path, model_dir: Path,
+                     fcfg: dict | None = None) -> dict:
+    """单图取证：启发式（ELA/噪声/频域/重压缩）+ 标识层（C2PA·国标 AIGC·参数块）
+    + 水印层（SDXL）+ 像素层（可插拔模型）→ flags + ai_verdict。无 RNG。"""
+    fcfg = fcfg or ccc.DEFAULTS["forensic"]
+    # P1-B：优先走共享像素缓存（抽图趟已回填媒体副本）；缓存层异常不应让
+    # 取证失败，回落 _imread_any（未 configure 时 ccp.pixels 本就等价直读）。
+    try:
+        img = ccp.pixels(Path(rec["path"]))[0]
+    except Exception:  # noqa: BLE001
+        img = _imread_any(Path(rec["path"]))
     if img is None:
-        return dict(image_id=rec["id"], flags=[], ai_model=None)
+        return dict(image_id=rec["id"], flags=[], ai_model=None,
+                    ai_verdict=ai_verdict([], None, None, fcfg))
     ev_dir = outdir / "evidence"
-    ev_dir.mkdir(exist_ok=True)
+    ev_dir.mkdir(parents=True, exist_ok=True)
     flags: list[dict] = []
     sus_any = False
     fl, s = _ela_analysis(img, ev_dir / f"ela_{rec['id']}.png")
@@ -387,25 +475,34 @@ def forensic_analyze(rec: dict, outdir: Path, model_dir: Path) -> dict:
     fl, s = _jpeg_recompress(img, was_jpeg)
     if fl:
         flags.append(fl); sus_any |= s
-    flags.extend(_metadata_flags(
-        Path(rec.get("path_display_original", rec["path"])), rec.get("origin")))
-    model = run_ai_model(img, model_dir)
+    # 标识层（原始字节；文档内嵌件也查）
+    raw = read_raw(rec)
+    id_flags, rep = _identity_flags(raw, rec.get("origin"), fcfg, model_dir)
+    flags.extend(id_flags)
+    # 水印层（像素；<256px 的图 diffusers 不嵌，模块内直接跳过）
+    if fcfg.get("watermark", True):
+        hit = cfw.detect_watermarks(img, deep=bool(fcfg.get("watermark_deep", True)))
+        if hit is not None:
+            flags.append(dict(type="sdxl_watermark", confidence=hit["confidence"],
+                              detail=hit["detail"], payload=hit["payload"], ber=hit["ber"],
+                              nbits=hit["nbits"], mode=hit["mode"], blocks=hit["blocks"]))
+    # 像素层
+    model = run_ai_model(img, model_dir, fcfg)
     if model is not None:
         flags.append(model)
     # 数值类 flag 只保留 conf≥0.3（0/低置信条目只制造噪音）；分类标签
-    # （元数据/AI 生成器/C2PA）是"有或无"的事实，恒保留
-    categorical = {"c2pa_manifest", "ai_generated_tag", "ps_edit_tag"}
+    # （元数据/凭证/水印/模型）是"有或无"的事实，恒保留
     flags = [f for f in flags
-             if f.get("confidence", 0) >= 0.3 or f["type"] in categorical]
+             if f.get("confidence", 0) >= 0.3 or f["type"] in _CATEGORICAL]
+    verdict = ai_verdict(flags, rep, model, fcfg)
+    suspicious = (sus_any or model is not None
+                  or verdict["level"] in ("confirmed", "declared", "likely", "suspect")
+                  or any(f["type"] == "c2pa_tampered" for f in flags))
     return dict(image_id=rec["id"], flags=flags,
-                ai_model=model, suspicious=bool(sus_any or model))
+                ai_model=model, ai_verdict=verdict, suspicious=bool(suspicious))
 
 
 # ---------------------------------------------------------------- 相似比对（文件内 + 跨文件）
-
-def _hamming(a: int, b: int) -> int:
-    return bin(a ^ b).count("1")
-
 
 _RATIO_KEYS = ("natural_ratio", "content_ratio", "overlay_ratio",
                "flat_ratio", "strong_px")
@@ -509,6 +606,157 @@ def _bbox_iou(p1: np.ndarray, p2: np.ndarray) -> float:
         max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
     ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - ix
     return ix / ua if ua > 0 else 0.0
+
+
+# 频带匹配的额外模糊档（目标像素；叠加在基础 σ=1 之上）与错位搜索范围。
+# 2.5px 封顶：再宽的频带已到"低频布局相似"的区间（与 T28d 粗扫标定一致），
+# 重度降采样的缩略图宁可不判 verified。
+_BAND_SIGMAS = (1.0, 1.5, 2.5)
+_SHIFTS9 = tuple((dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+# 细簇验证区的逐级外扩量（目标像素）。由小到大，取第一个够证据的最小区域。
+_HULL_PADS = (4, 8, 12, 16, 24, 32)
+
+
+def _dilate_poly(poly: np.ndarray, pad: int, w: int, h: int):
+    """多边形外扩 pad 像素（椭圆结构元），返回外扩后的最大外轮廓（裁剪到画面）。"""
+    m = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(m, [np.round(poly).astype(np.int32)], 255)
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(pad) + 1, 2 * int(pad) + 1))
+    m = cv2.dilate(m, k)
+    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    c = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float32)
+    return sd.clip_poly_rect(c, w, h)
+
+
+def _local_scale(M: np.ndarray, pt) -> float:
+    """M 在 pt 处的局部缩放 sqrt|det J|（目标像素 / 源像素）。"""
+    M = np.asarray(M, np.float64)
+    if M.shape != (3, 3):
+        return float(np.sqrt(abs(M[0, 0] * M[1, 1] - M[0, 1] * M[1, 0])))
+    a, b, c, d, e, f, g, h = (M[0, 0], M[0, 1], M[0, 2], M[1, 0], M[1, 1],
+                              M[1, 2], M[2, 0], M[2, 1])
+    X, Y = float(pt[0]), float(pt[1])
+    w = g * X + h * Y + 1.0
+    x = (a * X + b * Y + c) / w
+    y = (d * X + e * Y + f) / w
+    return float(np.sqrt(abs((a - x * g) * (e - y * h) - (b - x * h) * (d - y * g)))
+                 / abs(w))
+
+
+def _verify_cross_region(chA, chB, imgA, imgB, M, Minv, polyB, polyA,
+                         forbid_a, forbid_b, min_px, ncc_thr, rank_offset,
+                         threads) -> tuple:
+    """图间单簇在一个验证区上的像素验证：双向 + 频带/错位级联，未过闸时
+    逐级加码、过闸即停。返回 (ncc, rank, how)——how 是产出所报分数的配置
+    （审计用，写入结果的 verify_path）；证据不足时 (None, None, "")。
+    为什么双向（2026-11-24）：结构像素恒按"目标图"的拉普拉斯响应选取，分数
+    因此不对称——目标图里仅它独有的覆盖物（标注框、文字）会抢占结构像素把
+    相关拖垮（图片1↔图片2：以缩小版为目标 0.71，以原分辨率图为目标 0.97）。
+    两个方向各验一次、取更优者：真实副本总有一侧的选点不被劫持。
+    级联（每级只在上一级未过闸时执行；0、2 两级即改动前的全部行为）：
+      0  正向 · 门控通道 · 原生频带       1  反向 · 门控通道 · 原生频带
+      2  正向 B/G/R 九通道（同图内 ⑧b）  3  反向 B/G/R 九通道
+      4  频带匹配（只模糊较锐的一侧）+ ±1px 错位搜索
+    择优沿用多通道复验的规则（NCC 或秩相关高出 0.02 才替换），配置顺序固定，
+    结果确定。模糊阶梯（T28d，封顶 candidate）由调用方在末尾执行。"""
+    ncc = rank = None
+    how = ""
+
+    def take(n2, r2, tag):
+        nonlocal ncc, rank, how
+        if n2 is not None and ((ncc is None) or (n2 > ncc + 0.02)
+                               or (r2 is not None and rank is not None
+                                   and r2 > rank + 0.02)):
+            ncc, rank, how = n2, r2, tag
+
+    def passed():
+        return ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)[0] == ccm.VERIFIED
+
+    take(*sd.structure_correlations(chA, chB, M, polyB, exclude=forbid_b,
+                                    min_px=min_px), "fwd")
+    if not passed():
+        take(*sd.structure_correlations(chB, chA, Minv, polyA, exclude=forbid_a,
+                                        min_px=min_px), "rev")
+    has_bgr = (imgA is not None and imgB is not None
+               and imgA.ndim == 3 and imgB.ndim == 3)
+    if not passed() and has_bgr:
+        combos = [(cn, cm) for cn in "BGR" for cm in "BGR"]
+        for (cn, cm), (ncc2, rank2) in zip(combos, ccp.map_lim(
+                lambda cc: sd.structure_correlations(
+                    imgA[:, :, "BGR".index(cc[0])],
+                    imgB[:, :, "BGR".index(cc[1])],
+                    M, polyB, exclude=forbid_b, min_px=min_px),
+                combos, threads)):
+            take(ncc2, rank2, f"fwd:{cn}->{cm}")
+    if not passed() and has_bgr:
+        combos = [(cn, cm) for cn in "BGR" for cm in "BGR"]
+        for (cn, cm), (ncc2, rank2) in zip(combos, ccp.map_lim(
+                lambda cc: sd.structure_correlations(
+                    imgB[:, :, "BGR".index(cc[0])],
+                    imgA[:, :, "BGR".index(cc[1])],
+                    Minv, polyA, exclude=forbid_a, min_px=min_px),
+                combos, threads)):
+            take(ncc2, rank2, f"rev:{cn}->{cm}")
+    if not passed():
+        # 频带匹配 + 错位搜索。跨分辨率的副本两侧清晰度不同：把较锐的一侧
+        # 模糊到另一侧的频带再比（哪一侧更锐由基础频带下掩膜内的拉普拉斯
+        # 能量判定）。缩放 ≠ 1 时几何在低分辨率图上约 0.3~0.5px 的定位误差
+        # 到了高分辨率图上就是 1px 量级——最后在最优频带上做 ±1px 错位搜索
+        # （零错位 NCC ≥ 0.45 才值得搜：错位不可能把 <0.45 抬过 0.8）。
+        A = ({c: imgA[:, :, "BGR".index(c)] for c in "BGR"} if has_bgr else {"g": chA})
+        B = ({c: imgB[:, :, "BGR".index(c)] for c in "BGR"} if has_bgr else {"g": chB})
+        probe = sd.correlation_grid(A, B, M, polyB, exclude=forbid_b, min_px=min_px)
+        ea, eb = probe["hf_src"], probe["hf_tgt"]
+        if ea is not None and eb is not None:
+            fwd = dict(src="A", tgts=B, M=M, poly=polyB, exclude=forbid_b, d="fwd",
+                       scale=_local_scale(M, np.asarray(polyB, np.float64).mean(axis=0)))
+            rev = dict(src="B", tgts=A, M=Minv, poly=polyA, exclude=forbid_a, d="rev",
+                       scale=_local_scale(Minv, np.asarray(polyA, np.float64).mean(axis=0)))
+            calls = []
+            if ea > 1.5 * eb:        # A 更锐：正向给 A 预模糊（warp 前抗混叠），反向给目标 A 后模糊
+                calls += [dict(fwd, mode="pre", u=u, post_blurs=(0.0,)) for u in _BAND_SIGMAS]
+                calls.append(dict(rev, mode="post", u=0.0, post_blurs=_BAND_SIGMAS))
+            elif eb > 1.5 * ea:      # B 更锐：对称处理
+                calls.append(dict(fwd, mode="post", u=0.0, post_blurs=_BAND_SIGMAS))
+                calls += [dict(rev, mode="pre", u=u, post_blurs=(0.0,)) for u in _BAND_SIGMAS]
+            else:                    # 清晰度相当：只做错位搜索
+                calls += [dict(fwd, mode="base", u=0.0, post_blurs=(0.0,)),
+                          dict(rev, mode="base", u=0.0, post_blurs=(0.0,))]
+
+            def _grid(call, shifts, pair=None):
+                """一次网格评估；pair=(源通道, 目标通道) 时只算这一对通道。"""
+                src_img = A if call["src"] == "A" else B
+                keys = [pair[0]] if pair else list(src_img)
+                if call["mode"] == "pre":
+                    sig = call["u"] / max(call["scale"], 1e-6)
+                    srcs = {k: cv2.GaussianBlur(src_img[k], (0, 0), sig) for k in keys}
+                else:
+                    srcs = {k: src_img[k] for k in keys}
+                tgts = {pair[1]: call["tgts"][pair[1]]} if pair else call["tgts"]
+                g = sd.correlation_grid(srcs, tgts, call["M"], call["poly"],
+                                        exclude=call["exclude"], min_px=min_px,
+                                        post_blurs=call["post_blurs"], shifts=shifts)
+                head = f"band:{call['d']}:{call['mode']}{call['u']:g}"
+                return [(f"{head}:{sn}->{tn}"
+                         + ("" if sh == (0, 0) else f"@{sh[0]},{sh[1]}"),
+                         sb, sn, tn, n2, r2)
+                        for (sn, tn, sb, sh, n2, r2) in g["rows"]]
+
+            best = None            # (ncc, 调用, 源通道, 目标通道, σ后)
+            for call, res in zip(calls, ccp.map_lim(          # map 保序
+                    lambda cl: _grid(cl, ((0, 0),)), calls, threads)):
+                for _tag, sb, sn, tn, n2, r2 in res:
+                    take(n2, r2, _tag)
+                    if n2 is not None and (best is None or n2 > best[0]):
+                        best = (n2, call, sn, tn, sb)
+            if not passed() and best is not None and ncc is not None and ncc >= 0.45:
+                _n, call, sn, tn, sb = best
+                for _tag, _sb, _sn, _tn, n2, r2 in _grid(
+                        dict(call, post_blurs=(sb,)), _SHIFTS9, pair=(sn, tn)):
+                    take(n2, r2, _tag)
+    return ncc, rank, how
 
 
 def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
@@ -620,6 +868,12 @@ def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
     hB2, wB2 = chB.shape[:2]
     cornersA = np.array([[0, 0], [wA2, 0], [wA2, hA2], [0, hA2]], np.float32)
     cornersB = np.array([[0, 0], [wB2, 0], [wB2, hB2], [0, hB2]], np.float32)
+    forbid_a = None if maskA is None else (maskA == 0)
+    # P1-B：同图对内的模糊阶梯结果缓存（sigma -> (bA, bB)）。多个未过闸簇
+    # 都要复验时，chA/chB 与 sigma 完全相同，GaussianBlur 结果可逐位复用。
+    # 键只有 4/8/16 三档；32MP 每个通道 uint8 约 32MB，最多 3×2 个数组
+    # (~194MB)，与改动前 map_lim 三 sigma 并发计算时的瞬时峰值同量级。
+    blur_cache: dict[float, tuple[np.ndarray, np.ndarray]] = {}
     payloads = []
     for c in clusters:
         Minv = sd.invert_model(c["M"])
@@ -629,29 +883,38 @@ def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
         polyA = sd.clip_poly_rect(sd.transform_points(Minv, cornersB), wA2, hA2)
         if polyA is None or polyB is None:
             continue
-        ncc, rank = sd.structure_correlations(
-            chA, chB, c["M"], polyB, exclude=forbid, min_px=_mpx)
+        # 验证区 = 内点凸包（2026-11-24，与图内路径同约定）。旧实现只验"源图
+        # 四角经 M 映射"的整幅足迹：局部重复时足迹里大半是不重复的内容，NCC
+        # 被稀释到闸下——同分辨率把一块区域原样贴进另一张图，带真值评测 12 例
+        # 0 检出。凸包只覆盖几何一致的内点所在，即真正重复的那块。
+        # 细长簇（印迹条带、窄条面板、旋转 90° 的条带）的内点凸包只有几十 px
+        # 宽，结构像素不足下限：此时沿凸包**逐级小步外扩**（pad 4~32px），取
+        # 第一个够证据的最小区域——外扩越多混入的不重复内容越多（实测
+        # translate_220_1：pad 8 时 NCC 0.9997，pad 48 跌到 0.81）。
+        # 全部外扩档仍证据不足时回退整幅足迹：稀疏荧光裁剪的关键点只落在少数
+        # 亮斑上，整幅足迹还能给出结论。
+        # 能这样做的前提是抽簇已过投影退化闸（sd._pair_restart_kernel）：扇形
+        # 假共识的内点凸包单独看会给出 0.87 的虚假高相关。
+        polyB_h = sd.clip_poly_rect(
+            cv2.convexHull(c["p2"].astype(np.float32)).reshape(-1, 2), wB2, hB2)
+        polyA_h = sd.clip_poly_rect(
+            cv2.convexHull(c["p1"].astype(np.float32)).reshape(-1, 2), wA2, hA2)
+        regions = [(polyB, polyA)]
+        if polyA_h is not None and polyB_h is not None:
+            regions.insert(0, (polyB_h, polyA_h))
+            for pad in _HULL_PADS:
+                pb = _dilate_poly(polyB_h, pad, wB2, hB2)
+                pa = _dilate_poly(polyA_h, pad, wA2, hA2)
+                if pb is not None and pa is not None:
+                    regions.insert(1, (pb, pa))     # 由小到大排在整幅足迹之前
+        ncc = rank = how = None
+        for polyB, polyA in regions:
+            ncc, rank, how = _verify_cross_region(
+                chA, chB, imgA, imgB, c["M"], Minv, polyB, polyA,
+                forbid_a, forbid, _mpx, ncc_thr, rank_offset, threads)
+            if ncc is not None:
+                break
         level, _ = ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)
-        if level != ccm.VERIFIED and imgA is not None and imgB is not None \
-                and imgA.ndim == 3 and imgB.ndim == 3:
-            # 九通道复验并行计算、按原顺序串行择优（better 判定依赖随更新
-            # 演进的 ncc/rank，必须保序）——语义与串行版逐位一致
-            combos = [(cn, cm) for cn in "BGR" for cm in "BGR"]
-            combo_res = ccp.map_lim(
-                lambda cc: sd.structure_correlations(
-                    imgA[:, :, "BGR".index(cc[0])],
-                    imgB[:, :, "BGR".index(cc[1])],
-                    c["M"], polyB, exclude=forbid, min_px=_mpx),
-                combos, threads)
-            for (cn, cm), (ncc2, rank2) in zip(combos, combo_res):
-                if ncc2 is None:
-                    continue
-                if ((ncc is None)
-                        or (ncc2 > ncc + 0.02)
-                        or (rank2 is not None and rank is not None
-                            and rank2 > rank + 0.02)):
-                    ncc, rank = ncc2, rank2
-            level, _ = ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)
         # 降质副本模糊复验（T28d）：高倍缩小/重压缩的同视野副本在原生分辨
         # 率上 NCC 崩塌（图片2 框内子区 8-16× 缩放渲染实测 0.33，σ16 匹配
         # 模糊度后 0.53）；未过闸的簇用递增 σ 双侧同模糊重算 NCC 取最优。
@@ -661,16 +924,24 @@ def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
         blur_ncc = None
         if level != ccm.VERIFIED and ncc is not None and ncc >= 0.15:
             def _blur(sigma):
-                bA = cv2.GaussianBlur(chA, (0, 0), sigma)
-                bB = cv2.GaussianBlur(chB, (0, 0), sigma)
+                hit = blur_cache.get(sigma)
+                if hit is None:
+                    hit = (cv2.GaussianBlur(chA, (0, 0), sigma),
+                           cv2.GaussianBlur(chB, (0, 0), sigma))
+                    blur_cache[sigma] = hit
+                bA, bB = hit
                 return sd.structure_correlations(
                     bA, bB, c["M"], polyB, exclude=forbid, min_px=_mpx)
             blur_rank = None
-            for n2, r2 in ccp.map_lim(_blur, (4.0, 8.0, 16.0), threads):
+            blur_how = ""
+            for sigma, (n2, r2) in zip((4.0, 8.0, 16.0),
+                                       ccp.map_lim(_blur, (4.0, 8.0, 16.0), threads)):
                 if n2 is not None and (blur_ncc is None or n2 > blur_ncc):
                     blur_ncc, blur_rank = n2, r2
+                    blur_how = f"blur:{sigma:g}"
             if blur_ncc is not None and blur_ncc > (ncc or -1):
                 ncc, rank = blur_ncc, blur_rank if blur_rank is not None else rank
+                how = blur_how
                 level, _ = ccm.dual_gate(ncc, rank, ncc_thr, rank_offset)
                 if level == ccm.VERIFIED:
                     level = ccm.CANDIDATE   # 模糊通道封顶：不给像素级结论
@@ -705,6 +976,7 @@ def similar_pair_multi(fa: tuple, fb: tuple, min_inliers: int = 16,
             poly_a=[[float(v) for v in p] for p in polyA],
             poly_b=[[float(v) for v in p] for p in polyB],
             region_grown=grown,
+            verify_path=how or "",     # 产出所报分数的验证配置（审计用）
             matches_sample=[[float(a[0]), float(a[1]), float(b[0]), float(b[1])]
                             for a, b in zip(p1[::step], p2[::step])][:300]))
     return payloads
@@ -714,11 +986,15 @@ def candidate_pairs(records: list[dict], feats: dict, cfg: dict):
     """候选生成·暴力策略（两层）：
     exact —— 全部资产对的内容哈希比对（O(n²) 字符串比较，低信息图同样
              参与身份判定：规格"只保留全局特征"=哈希层仍可用）；
-    verify —— 仅对双方都有局部特征的资产对枚举，超过 full_pair_cap 对时
-             dHash 预筛（同文件/同尺寸/海明距 ≤ dhash_thr 入池）。
+    verify —— 仅对双方都有局部特征的资产对**全对**枚举。
     哈希/全局层只产候选、不做结论——verified 一律出自 similar_pair_multi 终验。
-    阶段 4 的索引投票策略与本函数同接口互换（ARCHITECTURE.md §3.2/§3.3）。"""
-    cand = cfg["candidates"]
+    阶段 4 的索引投票策略与本函数同接口互换（ARCHITECTURE.md §3.2/§3.3）。
+    dHash 预筛已删除（2026-11-24）：它以固定 128 二值化，暗底/亮底为主的图
+    整串为 0（18 张基准图 6 张全零），153 对里 147 对通过阈值 24——在本领域
+    既不省时间也不提供保护，而在"整幅布局不同但共享一块内容"时反而可能把真
+    候选挡在门外。候选收窄交给图间的投影退化闸与几何下限（实测图间 99% 的
+    抽出簇是退化共识，那才是真正的浪费）。dhash 字段仍作为资产元数据保留
+    （库的 source.json 存它，来源详情展示，审计用）。"""
     ids = [r["id"] for r in records if r["id"] in feats]
     for r in records:
         r.setdefault("dhash", ccf.dhash(_imread_any(Path(r["path"]))))
@@ -736,16 +1012,6 @@ def candidate_pairs(records: list[dict], feats: dict, cfg: dict):
             if by_id[a]["md5"] == by_id[b]["md5"]:
                 continue        # 身份对已在 exact 层报告
             pairs.append((a, b, by_id[a]["src_file"] == by_id[b]["src_file"]))
-    if len(pairs) > cand["full_pair_cap"]:
-        pruned = []
-        for a, b, same in pairs:
-            ra, rb = by_id[a], by_id[b]
-            same_dims = (ra["width"], ra["height"]) == (rb["width"], rb["height"])
-            if same or same_dims or _hamming(ra["dhash"], rb["dhash"]) <= cand["dhash_thr"]:
-                pruned.append((a, b, same))
-        emit("info", 0, f"图片对 {len(pairs)} 超过 {cand['full_pair_cap']}，"
-                        f"dHash 预筛后 {len(pruned)} 对进入 SIFT 验证")
-        pairs = pruned
     return exact_pairs, pairs, by_id
 
 
@@ -803,7 +1069,8 @@ def detect_similar(records: list[dict], feats: dict, cfg: dict,
                 overlap_frac_a=res["overlap_a"], overlap_frac_b=res["overlap_b"],
                 region_grown=res["region_grown"],
                 matches_sample=res["matches_sample"], same_file=same_file,
-                ncc_thr=v["ncc_thr"], rank_offset=v["rank_offset"])
+                ncc_thr=v["ncc_thr"], rank_offset=v["rank_offset"],
+                extra={"verify_path": res.get("verify_path", "")})
             if made["verdict"]["level"] not in (ccm.VERIFIED, ccm.CANDIDATE):
                 if rej_taken:
                     continue        # 每对只保留最优一条近失证据，防淹没
@@ -832,8 +1099,20 @@ def main():
     ap = argparse.ArgumentParser(description="CopyCatch 检测引擎")
     ap.add_argument("--input", help="文件或目录（三类检测模式）")
     ap.add_argument("--outdir", required=True, help="结果输出目录")
-    ap.add_argument("--modes", default="intra,simil,forensic",
-                    help="逗号分隔: intra,simil,forensic")
+    ap.add_argument("--modes", default="intra,simil,forensic,excel",
+                    help="逗号分隔: intra,simil,forensic,excel（excel=数据核查，"
+                         "只对 xlsx/xlsm/csv 生效，结果写 excel_checks 段；"
+                         "输入里没有表格时该模式零开销、不写 excel_checks）")
+    ap.add_argument("--excel-min-relation", type=int, default=None,
+                    help="数据核查：关系类（列对偏移/整行平移/尾数一致）最小样本")
+    ap.add_argument("--excel-min-stats", type=int, default=None,
+                    help="数据核查：统计类（末位数字/随机指纹）最小样本")
+    ap.add_argument("--excel-min-drift", type=int, default=None,
+                    help="数据核查：等差漂移最小点数（≥3 个连续等差）")
+    ap.add_argument("--excel-max-findings", type=int, default=None,
+                    help="数据核查：每类结论输出条数上限")
+    ap.add_argument("--excel-csv", action="store_true",
+                    help="数据核查：把 .csv 也纳入（无公式与格式信息，只跑数值层）")
     ap.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     ap.add_argument("--min-inliers", type=int, default=None,
                     help="几何簇最小内点数（缺省取配置 verify.min_inliers）")
@@ -855,6 +1134,8 @@ def main():
                     help="缺省取配置 candidates.top_k")
     ap.add_argument("--config", help="TOML 配置文件（阈值外置；"
                                      "--write-config 生成模板）")
+    ap.add_argument("--model-dir", help="像素鉴定模型目录（models/<名>/manifest.json +"
+                                        "ONNX；缺省引擎旁 models/）。aigc_producers.json 也放这里")
     ap.add_argument("--write-config", help="生成配置模板到指定路径并退出")
     args = ap.parse_args()
 
@@ -864,7 +1145,8 @@ def main():
         od.mkdir(parents=True, exist_ok=True)
         (od / "results.json").write_text(
             json.dumps(dict(version=ccm.SCHEMA_VERSION, mode="write-config",
-                            path=str(p)), ensure_ascii=False), encoding="utf-8")
+                            path=str(p)), ensure_ascii=False,
+                       default=_json_default), encoding="utf-8")
         print(f"[配置] 模板已写入 {p}")
         return
 
@@ -874,6 +1156,15 @@ def main():
         cfg["verify"]["ncc_thr"] = args.ncc_thr
     if args.min_inliers is not None:
         cfg["verify"]["min_inliers"] = args.min_inliers
+    # 数据核查运行时覆盖（GUI 设置页 → 主进程 → 这里；与 ncc_thr 同优先级模型）
+    for _k, _v in (("min_n_relation", args.excel_min_relation),
+                   ("min_n_stats", args.excel_min_stats),
+                   ("min_n_drift", args.excel_min_drift),
+                   ("max_findings_per_type", args.excel_max_findings)):
+        if _v is not None and _v > 0:
+            cfg["excel"][_k] = int(_v)
+    if args.excel_csv:
+        cfg["excel"]["csv"] = True
     v = cfg["verify"]
 
     # 性能装配（[perf] 节，2026-09-29）：GPU 单持有者（主进程）+ 预热、
@@ -882,13 +1173,33 @@ def main():
     threads = perf["threads"] or ccp.auto_threads()
     ccp.configure(pixel_cache_mb=perf["pixel_cache_mb"])
     use_cuda = ccp.use_cuda(args.device)
+
+    # 内存自适应档位（P0-B）：32MP 并发 SIFT 实测峰值 33GB，低内存机器按
+    # 档位降 SIFT/cv2 线程防 OOM。high 档 = 改动前行为（sift=auto、OpenCV
+    # 默认内部线程）。显式配置 perf.threads / perf.cv_threads 非 0 时优先；
+    # 验证线程跟随 SIFT 线程（低配下防验证段线程超订），进程池保持配置
+    # workers（CPU RANSAC，不改语义）。
+    mem = ccp.memory_profile(perf.get("mem_profile", "auto"))
+    sift_threads = int(perf["threads"]) if perf["threads"] else int(mem["sift_threads"])
+    verify_threads = sift_threads
+    cv_threads = int(perf["cv_threads"] or 0) or int(mem["cv_threads"])
+    if cv_threads > 0:
+        cv2.setNumThreads(cv_threads)
+    else:
+        # 常驻 server 跨请求复位：cv2 线程数是进程全局状态，上一请求若降档
+        # 设置过 8/4，high 档必须显式恢复默认（-1=系统默认；新进程里等价于
+        # 默认 28，不改变 high 基线）。
+        cv2.setNumThreads(-1)
     if use_cuda:
         emit("stage", 0.01, "GPU 初始化（CUDA 上下文一次性预热）…")
         ccp.warmup(args.device)
         emit("stage", 0.01, f"并行装配：线程 {threads}，GPU KNN 开（主进程单持有）")
     else:
         emit("stage", 0.01, f"并行装配：线程 {threads}，RANSAC 进程池 {sd._POOL_WORKERS}")
-    sd.set_parallel(sift_threads=threads, verify_threads=threads,
+    emit("stage", 0.01,
+         f"内存档位 {mem['name']}（{mem['reason']}）：SIFT/验证线程 {sift_threads}，"
+         f"cv2 线程 {'OpenCV 默认' if cv_threads <= 0 else cv_threads}")
+    sd.set_parallel(sift_threads=sift_threads, verify_threads=verify_threads,
                     pool_workers=perf["workers"])
     disk = ccd.DiskFeatCache.open_default(
         perf["feat_disk_cache"], perf["disk_cache_mb"], perf["cache_dir"])
@@ -920,7 +1231,8 @@ def main():
                                stats=summary | dict(
                                    sources_list=lib.list_sources()))
             (outdir / "results.json").write_text(
-                json.dumps(env, ensure_ascii=False, indent=1), encoding="utf-8")
+                json.dumps(env, ensure_ascii=False,
+                           default=_json_default), encoding="utf-8")
             emit("done", 1.0,
                  f"来源 {summary['source_id']} 新增 {summary['added']} 张图；"
                  f"库内共 {summary['sources']} 来源 / {summary['images']} 图 / "
@@ -932,7 +1244,8 @@ def main():
                                stats=lib.stats(),
                                sources=lib.list_sources())
             (outdir / "results.json").write_text(
-                json.dumps(env, ensure_ascii=False, indent=1), encoding="utf-8")
+                json.dumps(env, ensure_ascii=False,
+                           default=_json_default), encoding="utf-8")
             emit("done", 1.0, str(outdir / "results.json"))
             return
         if args.db_source_detail:
@@ -941,7 +1254,8 @@ def main():
                                stats=lib.stats(),
                                detail=lib.source_detail(args.db_source_detail))
             (outdir / "results.json").write_text(
-                json.dumps(env, ensure_ascii=False, indent=1), encoding="utf-8")
+                json.dumps(env, ensure_ascii=False,
+                           default=_json_default), encoding="utf-8")
             emit("done", 1.0, str(outdir / "results.json"))
             return
         if args.db_remove:
@@ -950,7 +1264,8 @@ def main():
                                config_snapshot=snap, assets=[], matches=[],
                                stats=summary)
             (outdir / "results.json").write_text(
-                json.dumps(env, ensure_ascii=False, indent=1), encoding="utf-8")
+                json.dumps(env, ensure_ascii=False,
+                           default=_json_default), encoding="utf-8")
             emit("done", 1.0,
                  f"已删除来源 {summary['removed']}；剩余 {summary['sources']} "
                  f"来源 / {summary['images']} 图")
@@ -961,7 +1276,8 @@ def main():
                                config_snapshot=snap, assets=[], matches=[],
                                stats=report)
             (outdir / "results.json").write_text(
-                json.dumps(env, ensure_ascii=False, indent=1), encoding="utf-8")
+                json.dumps(env, ensure_ascii=False,
+                           default=_json_default), encoding="utf-8")
             emit("done", 1.0, f"校验完成：{len(report['problems'])} 个问题")
             return
         if args.db_query:
@@ -970,7 +1286,8 @@ def main():
                            ncc_thr=v["ncc_thr"],
                            min_inliers=v["min_inliers"])
             (outdir / "results.json").write_text(
-                json.dumps(r, ensure_ascii=False, indent=1), encoding="utf-8")
+                json.dumps(r, ensure_ascii=False,
+                           default=_json_default), encoding="utf-8")
             emit("done", 1.0, str(outdir / "results.json"))
             return
 
@@ -978,14 +1295,23 @@ def main():
         ap.error("需要 --input（检测）或库命令（--db-import/--db-query 等）")
     modes = set(args.modes.split(","))
     input_path = Path(args.input)
-    model_dir = _HERE / "models"
+    # 像素鉴定模型目录：开发态 = 引擎旁 models/；打包后 _HERE 落在包内（onefile 是
+    # 临时解包目录），改用 exe 旁 models/；CLI --model-dir 优先
+    if args.model_dir:
+        model_dir = Path(args.model_dir)
+    elif getattr(sys, "frozen", False):
+        model_dir = Path(sys.executable).resolve().parent / "models"
+    else:
+        model_dir = _HERE / "models"
 
     # 1. 枚举源文件（跳过输出目录自身，防自吞）
+    excel_exts = set(cfx.EXCEL_EXTS) | ({".csv"} if cfg["excel"].get("csv") else set())
     if input_path.is_dir():
         outdir_abs = outdir.resolve()
         srcs = sorted({p for p in input_path.rglob("*")
                        if p.is_file() and p.suffix.lower()
-                       in (IMG_EXTS | set(ZIP_DOC_EXTS) | {".pdf", ".doc", ".ppt", ".xls"})
+                       in (IMG_EXTS | set(ZIP_DOC_EXTS) | excel_exts
+                           | {".pdf", ".doc", ".ppt", ".xls"})
                        and outdir_abs not in p.resolve().parents})
     else:
         srcs = [input_path]
@@ -1012,6 +1338,7 @@ def main():
             "modes": sorted(modes), "device": args.device},
         assets=[], matches=[], flags=[])
     result["stats"].update(sources=len(srcs), images=len(records))
+    result["stats"]["mem_profile"] = mem      # 内存档位摘要（json 安全）
 
     # 2b. 掩膜预处理趟（intra/simil 需要；forensic-only 跳过省时）
     mask_store: dict[int, dict] = {}
@@ -1029,7 +1356,7 @@ def main():
 
     def _forensic_all():
         forensic_box.extend(ccp.map_lim(
-            lambda r: forensic_analyze(r, outdir, model_dir), records, threads))
+            lambda r: forensic_analyze(r, outdir, model_dir, cfg["forensic"]), records, threads))
 
     forensic_thread = None
     if "forensic" in modes and records:
@@ -1059,7 +1386,10 @@ def main():
                         "stage", 0.15 + 0.45 * (i + f) / len(records),
                         f"{r['name'][:28]}：{m}"),
                     disk_cache=disk, cache_ns=feat_ns,
-                    fkey=r.get("fkey"))
+                    fkey=r.get("fkey"),
+                    merge=cfg["intra"]["merge_overlap"] < 1.0,
+                    merge_overlap=cfg["intra"]["merge_overlap"],
+                    merge_resid_px=cfg["intra"]["merge_resid_px"])
                 side = ccm.make_side(r["id"])
                 for p in rep["pairs"]:
                     result["matches"].append(ccm.make_intra_match(
@@ -1082,22 +1412,8 @@ def main():
         emit("stage", 0.85,
              f"相似/同源图片对 {len(result['matches']) - n0}")
 
-    # 5. 取证（单图标记，结构独立于 MatchResult）——与图内/图间检测
-    #    【重叠执行】（T32c）：forensic 全程无 RNG、只写各图独立的证据
-    #    文件，与检测主流程互不依赖；后台线程跑，主流程结束后聚合。
-    #    （重叠期间不逐图 emit，结束后一次报数——避免与检测进度交错。）
-    forensic_box: list = []
-
-    def _forensic_all():
-        forensic_box.extend(ccp.map_lim(
-            lambda r: forensic_analyze(r, outdir, model_dir), records, threads))
-
-    forensic_thread = None
-    if "forensic" in modes and records:
-        forensic_thread = threading.Thread(target=_forensic_all, daemon=True)
-        forensic_thread.start()
-
-    # 5b. 聚合取证结果（检测主流程结束后 join）
+    # 5b. 聚合取证结果（检测主流程结束后 join；取证线程在 2b 之后已启动，
+    #     与图内/图间检测重叠执行——重复启动的第二份已在 P0 修复中删除）
     if forensic_thread is not None:
         forensic_thread.join()
         emit("stage", 0.85, f"取证分析完成 {len(forensic_box)}/{len(records)}")
@@ -1112,12 +1428,32 @@ def main():
     result["stats"]["intra_clusters"] = sum(
         1 for m in result["matches"]
         if m["kind"] == "intra" and m["verdict"]["level"] == ccm.VERIFIED)
+
+    # 6. 数据核查（excel 模式；口径=偏移参数，见 docs/数据核查设计.md）
+    #    只读源文件、只写 excel_checks 段——不动 assets/matches/flags，
+    #    现有 32MP/1MP 基线摘要不受影响。
+    if "excel" in modes and cfg["excel"].get("enabled", True):
+        excel_srcs = [s for s in srcs if s.suffix.lower() in excel_exts]
+        if excel_srcs:
+            emit("stage", 0.88, f"数据核查 {len(excel_srcs)} 个表格…")
+            try:
+                result["excel_checks"] = cfx.analyze_files(excel_srcs, cfg["excel"])
+                sm = result["excel_checks"]["summary"]
+                emit("stage", 0.9,
+                     f"数据核查完成：强证据 {sm.get('强证据', 0)}、"
+                     f"中置信 {sm.get('中置信', 0)}、弱线索 {sm.get('弱线索', 0)}")
+            except Exception as e:  # noqa: BLE001  数据核查失败不应拖垮整批检测
+                emit("warn", 0.9, f"数据核查失败：{type(e).__name__}: {e}")
+                result["excel_checks"] = dict(files=[], summary={}, stats={},
+                                              error=f"{type(e).__name__}: {e}")
+
     # 资产清单最后组装：natural_ratio 已由特征阶段写回（simil 关时为 null，
     # 阶段 3 掩膜扩展后对所有资产常备计算）
     result["assets"].extend(ccm.asset_json(r) for r in records)
 
     (outdir / "results.json").write_text(
-        json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
+        json.dumps(result, ensure_ascii=False,
+                   default=_json_default), encoding="utf-8")
     emit("done", 1.0, str(outdir / "results.json"))
 
 

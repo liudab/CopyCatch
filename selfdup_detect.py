@@ -12,7 +12,9 @@
                 Lowe 比值阶梯（排除自身与近距点）召回，迭代 RANSAC 抽取多个
                 几何簇（每簇=一对重复区域），镜像变体在翻转坐标系内匹配后折叠
                 回原图，平凡自映射簇（恒等/近恒等变换）剔除，最后结构像素 NCC
-                确认。免分割对任意排版通用，面板不再需要可分。
+                确认；已验证簇再做同迁移合并——区域物理重叠且迁移方向/距离
+                一致的簇并为一片（merge_shift_clusters，--no-merge 关闭）。
+                免分割对任意排版通用，面板不再需要可分。
   1. 面板分割    （--mode panels）程序化检测内容面板边界（背景色估计 + 结构密度
                 图 + 连通域），避免手工猜面板坐标；失败时可 --panels 手工指定
                 或自动按留白切分。
@@ -223,8 +225,11 @@ def best_channel(bgr: np.ndarray) -> np.ndarray:
 
 
 def _geometry_verify(p1: np.ndarray, p2: np.ndarray, shapeA, shapeB,
-                     reproj: float) -> dict | None:
-    """单应(MAGSAC)与部分仿射(RANSAC)双模型验证，取内点多者（含展布检查）。"""
+                     reproj: float, flag_degenerate: bool = False) -> dict | None:
+    """单应(MAGSAC)与部分仿射(RANSAC)双模型验证，取内点多者（含展布检查）。
+    flag_degenerate（图间路径，2026-11-24）：投影退化的候选不参与择优；若再无
+    其他候选，返回内点最多的退化候选并标记 degenerate=True，由调用方只清除其
+    内点、不记录（同图内平凡簇的处理）。图内路径不传——抽簇序列逐位不变。"""
     cands = []
     Hm, maskH = cv2.findHomography(p1, p2, cv2.USAC_MAGSAC, reproj,
                                    maxIters=20000, confidence=0.99999)
@@ -236,16 +241,86 @@ def _geometry_verify(p1: np.ndarray, p2: np.ndarray, shapeA, shapeB,
     if Am is not None and maskA is not None:
         cands.append(("affine-partial", Am, maskA.ravel().astype(bool)))
     best = None
+    best_deg = None
     for model, M, inlier in cands:
         n_in = int(inlier.sum())
         if n_in < 8:
             continue
         if not _spread_ok(p1[inlier], p2[inlier], shapeA, shapeB)[0]:
             continue
+        if flag_degenerate and _degenerate_homography(M, p1[inlier]):
+            if best_deg is None or n_in > best_deg["inliers"]:
+                best_deg = dict(model=model, M=M, inlier_mask=inlier, inliers=n_in,
+                                p1=p1, p2=p2, degenerate=True)
+            continue
         if best is None or n_in > best["inliers"]:
             best = dict(model=model, M=M, inlier_mask=inlier, inliers=n_in,
                         p1=p1, p2=p2)
-    return best
+    return best if best is not None else best_deg
+
+
+# 投影退化判据的内点集局部缩放比上限（图间路径）。实测：真实跨图重复的
+# 内点集缩放比为 1.00，图内 62 个 verified 簇最大 1.82（21 内点的透视
+# 变形副本），而噪声上的塌缩单应动辄 >10 或极线直接穿过内点集。
+_DEGEN_SCALE_RATIO = 3.0
+
+
+def _degenerate_homography(M: np.ndarray, p1: np.ndarray) -> bool:
+    """投影退化单应：极线（分母 w=0）穿过内点集，或内点集上局部缩放
+    sqrt|det J| 的最大/最小比 > _DEGEN_SCALE_RATIO。噪声点上拟合的单应会
+    "塌缩"成扇形——把源图一大片点压进目标图一小块，目标关键点够密时成百上
+    千个点落进容差成了"内点"，逐像素却毫不相关（12 图 62 对的图间阶段抽出
+    512 簇，505 个属此类；基线 65 条图间 rejected 里 64 条如此）。仿射无
+    投影部，恒不退化。"""
+    if M.shape != (3, 3):
+        return False
+    M = np.asarray(M, np.float64)
+    g, h = M[2, 0], M[2, 1]
+    X, Y = p1[:, 0].astype(np.float64), p1[:, 1].astype(np.float64)
+    w = g * X + h * Y + 1.0
+    if (w > 0).any() and (w < 0).any():
+        return True
+    a, b, d, e = M[0, 0], M[0, 1], M[1, 0], M[1, 1]
+    x = (a * X + b * Y + M[0, 2]) / w
+    y = (d * X + e * Y + M[1, 2]) / w
+    det = ((a - x * g) * (e - y * h) - (b - x * h) * (d - y * g)) / (w * w)
+    s = np.sqrt(np.abs(det))
+    return bool(s.max() > _DEGEN_SCALE_RATIO * s.min())
+
+
+# ---------------------------------------------------------------- 关键点掩膜过滤（P1，numpy）
+# 旧实现逐个 keypoint 做 Python 列表推导（32MP 9 作业约 22 万次属性访问/取整/
+# 索引），是纯 Python 热点；改为一次向量化索引。索引在 float64 域计算：
+# float32 的 pt 转 double 精确、+0.5 精确、floor 与旧 int() 截断对非负值
+# 逐位一致；越界点防御性剔除（旧路径会 IndexError，SIFT 关键点实际不越界）。
+
+def _mask_filter_kp(kp, de: np.ndarray | None,
+                    mask: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    """关键点级掩膜过滤：返回 (pts float32[N,2], de[N,128]|de)，保持原顺序。
+    语义 == 旧 `sel=[i for i,k in enumerate(kp) if mask[int(k.pt[1]+0.5),
+    int(k.pt[0]+0.5)]]`（mask 非零/True 保留）。"""
+    # cv2.KeyPoint_convert：C++ 侧直接输出 float32[N,2]（与逐点 k.pt 收集
+    # 逐位相等，实测 5000 点 maxdiff=0），避免 ~4 万次 Python 属性访问。
+    pts = cv2.KeyPoint_convert(kp)
+    h, w = mask.shape[:2]
+    ix = np.floor(pts[:, 0].astype(np.float64) + 0.5).astype(np.int64)
+    iy = np.floor(pts[:, 1].astype(np.float64) + 0.5).astype(np.int64)
+    ok = (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h)
+    sel = np.zeros(len(kp), bool)
+    if ok.any():
+        sel[ok] = mask[iy[ok], ix[ok]].astype(bool)
+    return pts[sel], (de[sel] if de is not None else None)
+
+
+def _kp_pts_de(kp, de: np.ndarray | None,
+               mask: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray | None]:
+    """detectAndCompute 结果 → (pts float32, desc)；mask 非空时做关键点过滤。
+    空结果返回 (0,2) 点集与 None（与旧路径一致）。"""
+    if de is None or not kp:
+        return np.zeros((0, 2), np.float32), de
+    if mask is None:
+        return cv2.KeyPoint_convert(kp), de
+    return _mask_filter_kp(kp, de, mask)
 
 
 def _sift_variant(imgA: np.ndarray, imgB: np.ndarray, min_inliers: int,
@@ -261,21 +336,11 @@ def _sift_variant(imgA: np.ndarray, imgB: np.ndarray, min_inliers: int,
     sift = cv2.SIFT_create(nfeatures=0, contrastThreshold=0.012, edgeThreshold=12)
     kpA, deA = sift.detectAndCompute(imgA, maskA)
     kpB, deB = sift.detectAndCompute(imgB, maskB)
-    if maskA is not None and kpA:
-        selA = [i for i, k in enumerate(kpA)
-                if maskA[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
-        kpA = [kpA[i] for i in selA]
-        deA = deA[selA] if deA is not None else None
-    if maskB is not None and kpB:
-        selB = [i for i, k in enumerate(kpB)
-                if maskB[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
-        kpB = [kpB[i] for i in selB]
-        deB = deB[selB] if deB is not None else None
-    if deA is None or deB is None or len(kpA) < 8 or len(kpB) < 8:
+    ptsA, deA = _kp_pts_de(kpA, deA, maskA)
+    ptsB, deB = _kp_pts_de(kpB, deB, maskB)
+    if deA is None or deB is None or len(ptsA) < 8 or len(ptsB) < 8:
         return None
     flann = cv2.FlannBasedMatcher(dict(algorithm=1, trees=5), dict(checks=64))
-    ptsA = np.float32([k.pt for k in kpA])
-    ptsB = np.float32([k.pt for k in kpB])
     hB, wB = imgB.shape[:2]
     best = None
     for ratio in (0.75, 0.80, 0.85, 0.90):
@@ -358,12 +423,7 @@ def pair_detect(ch: np.ndarray, mask: np.ndarray | None = None,
             out[variant] = (np.zeros((0, 2), np.float32),
                             np.zeros((0, 128), np.float32))
             continue
-        if m is not None:
-            sel = [i for i, k in enumerate(kp)
-                   if m[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
-            out[variant] = (np.float32([kp[i].pt for i in sel]), de[sel])
-        else:
-            out[variant] = (np.float32([k.pt for k in kp]), de)
+        out[variant] = _kp_pts_de(kp, de, m)
     return out
 
 
@@ -417,11 +477,14 @@ def _pair_restart_kernel(payload):
                 if len(cand) < min_inliers:
                     break
                 best = _geometry_verify(ptsA[ia[cand]], ptsB[ib[cand]],
-                                        shapeA, shapeB, reproj)
+                                        shapeA, shapeB, reproj, flag_degenerate=True)
                 if best is None or best["inliers"] < min_inliers:
                     break
                 inl = best["inlier_mask"]
                 sub = cand[inl]
+                if best.get("degenerate"):
+                    alive[sub] = False     # 投影退化共识：只清除，不记录（同图内平凡簇）
+                    continue
                 p1o = best["p1"][inl]
                 p2o = best["p2"][inl]
                 M = best["M"]
@@ -460,6 +523,10 @@ def pair_clusters(chA: np.ndarray, chB: np.ndarray, min_inliers: int = 16,
     内重复检测 B 侧 9 次、KNN 3 次——结果确定性不变，纯浪费）；featsA/
     featsB 传入 pair_detect 缓存结果时完全跳过现场检测，与现场逐位一致；
     runner 把每次重启派发到进程池（种子在内核内复位）。
+    投影退化闸（2026-11-24）：极线穿过内点集或内点集局部缩放比 > 3 的
+    单应共识只清除其内点、不记录（_degenerate_homography）——图间阶段抽
+    出的簇 99% 是这类"扇形"假共识，逐像素毫不相关，却占用簇名额并触发
+    上千次无效验证。真实跨图重复的缩放比为 1.00，无一被闸掉。
     返回按内点数降序的簇列表，每簇 dict(model, M, inliers, p1, p2,
     variant, ratio_thr)，M/p2 均为 B 图原坐标系。"""
     if featsA is None:
@@ -662,10 +729,110 @@ def structure_correlations(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
     return pear, spear
 
 
-def structure_ncc(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
-                  polyB: np.ndarray, exclude: np.ndarray | None = None) -> float | None:
-    """兼容旧接口：只返回 Pearson NCC（防护层同 structure_correlations）。"""
-    return structure_correlations(chA, chB, M, polyB, exclude)[0]
+def _rank_corr(a: np.ndarray, b: np.ndarray) -> float | None:
+    """秩相关（Spearman）：秩 = 排序序的逆置换（一次 argsort + 散射赋值，
+    与 argsort(argsort(x)) 逐位相同，见 grow_region 的说明）。a/b 需为
+    float32 一维。"""
+    oa = np.argsort(a)
+    ra = np.empty(a.shape, np.float64)
+    ra[oa] = np.arange(a.size, dtype=np.float64)
+    ob = np.argsort(b)
+    rb = np.empty(b.shape, np.float64)
+    rb[ob] = np.arange(b.size, dtype=np.float64)
+    ra -= ra.mean()
+    rb -= rb.mean()
+    den = float(np.sqrt((ra * ra).sum() * (rb * rb).sum()))
+    return None if den < 1e-6 else float((ra * rb).sum() / den)
+
+
+def correlation_grid(srcs: dict, tgts: dict, M: np.ndarray, poly: np.ndarray,
+                     exclude: np.ndarray | None = None,
+                     min_px: int | None = None, post_blurs: tuple = (0.0,),
+                     shifts: tuple = ((0, 0),), max_px: int = 32768) -> dict:
+    """多配置结构像素相关（图间终验的频带/错位/通道网格，2026-11-24）。
+    srcs/tgts：{标签: 单通道图}；M：源→目标；poly：目标坐标系验证多边形。
+    post_blurs：目标侧在基础 σ=1 之上再叠加的模糊 σ（目标像素），每档各自
+    做一次结构像素选取；shifts：源采样栅格相对目标的整数错位 (dx, dy)。
+    统计口径与 structure_correlations 一致（σ=1 双侧模糊、|Laplacian| P90
+    结构像素、掩膜内缩 2px、exclude 不采样不进分位数、证据下限同档）。
+    省力之处：①源侧每通道只 warp 一次——裁剪栅格按最大错位外扩，各错位
+    就是栅格平移（栅格本有 16px 边距，外扩 1px 不触及多边形）；②目标侧
+    每通道每模糊档只做一次模糊+拉普拉斯；③结构像素超过 max_px 时按扫描序
+    等距抽样再算相关（基础配置仍走 structure_correlations 的全量计算，本
+    函数只服务加码档）。返回 dict(rows, hf_src, hf_tgt)：rows =
+    [(源标签, 目标标签, σ后, (dx,dy), pearson, spearman|None)]；hf 为基础
+    频带下掩膜内 |Laplacian| 均方（源侧取首通道、零错位），供调用方判断
+    哪一侧更锐。证据不足时 hf 为 None、rows 为空。"""
+    hB, wB = tgts[next(iter(tgts))].shape[:2]
+    px = np.round(poly).astype(np.int32)
+    _m = 16
+    x0 = max(0, int(px[:, 0].min()) - _m)
+    x1 = min(wB, int(px[:, 0].max()) + 1 + _m)
+    y0 = max(0, int(px[:, 1].min()) - _m)
+    y1 = min(hB, int(px[:, 1].max()) + 1 + _m)
+    if x1 <= x0 or y1 <= y0:
+        return dict(rows=[], hf_src=None, hf_tgt=None)
+    rw, rh = x1 - x0, y1 - y0
+    r = max(max(abs(int(dx)), abs(int(dy))) for dx, dy in shifts)
+    # 输出平移 T 复合进 M：采样格点与全帧一一对应（整数偏移，含错位外扩 r）
+    T = np.float64([[1, 0, -(x0 - r)], [0, 1, -(y0 - r)], [0, 0, 1]])
+    M64 = np.asarray(M, np.float64)
+    EW, EH = rw + 2 * r, rh + 2 * r
+    src_ext: dict[str, np.ndarray] = {}
+    for name, ch in srcs.items():
+        if M64.shape == (3, 3):
+            wimg = cv2.warpPerspective(ch, (T @ M64), (EW, EH),
+                                       flags=cv2.INTER_LINEAR)
+        else:
+            Ml = T @ np.vstack([M64, [0, 0, 1]])
+            wimg = cv2.warpAffine(ch, Ml[:2], (EW, EH), flags=cv2.INTER_LINEAR)
+        src_ext[name] = cv2.GaussianBlur(wimg, (0, 0), 1.0)
+    mask = np.zeros((rh, rw), np.uint8)
+    cv2.fillPoly(mask, [(px - np.int32([x0, y0]))], 255)
+    mask = cv2.erode(mask, np.ones((5, 5), np.uint8))
+    forb = (np.zeros((rh, rw), bool) if exclude is None
+            else exclude[y0:y1, x0:x1].astype(bool))
+    floor = min_px if min_px is not None else (300 if hB * wB >= 400_000 else 120)
+    if int(mask.sum()) // 255 < floor:
+        return dict(rows=[], hf_src=None, hf_tgt=None)
+    m_ok = (mask > 0) & ~forb
+    hf_src = hf_tgt = None
+    if m_ok.any():
+        # 两侧清晰度：各通道基础频带下拉普拉斯能量之和（源侧取零错位）
+        hf_src = 0.0
+        for s_ext in src_ext.values():
+            lap_s = cv2.Laplacian(s_ext[r:r + rh, r:r + rw], cv2.CV_32F, ksize=3)
+            hf_src += float((lap_s[m_ok].astype(np.float64) ** 2).mean())
+    rows = []
+    for tname, ch in tgts.items():
+        crop = ch[y0:y1, x0:x1]
+        for sb in post_blurs:
+            sig = 1.0 if sb <= 0 else float(np.sqrt(1.0 + float(sb) ** 2))
+            cb = cv2.GaussianBlur(crop, (0, 0), sig)
+            lap = np.abs(cv2.Laplacian(cb, cv2.CV_32F, ksize=3))
+            in_ov = lap[m_ok]
+            if in_ov.size < floor:
+                continue
+            tau = max(3.0, float(np.percentile(in_ov, 90)))
+            ys, xs = np.nonzero((lap > tau) & m_ok)
+            if len(ys) < floor:
+                continue
+            if sb <= 0 and m_ok.any():
+                hf_tgt = (in_ov.astype(np.float64) ** 2).mean() + (hf_tgt or 0.0)
+            if len(ys) > max_px:
+                sel = np.arange(0, len(ys), int(np.ceil(len(ys) / max_px)))
+                ys, xs = ys[sel], xs[sel]
+            b = cb[ys, xs].astype(np.float32)
+            b -= b.mean()
+            for sname, s_ext in src_ext.items():
+                for (dx, dy) in shifts:
+                    a = s_ext[ys + r - int(dy), xs + r - int(dx)].astype(np.float32)
+                    a -= a.mean()
+                    den = float(np.sqrt((a * a).sum() * (b * b).sum()))
+                    pear = None if den < 1e-6 else float((a * b).sum() / den)
+                    spear = None if pear is None else _rank_corr(b, a)
+                    rows.append((sname, tname, sb, (int(dx), int(dy)), pear, spear))
+    return dict(rows=rows, hf_src=hf_src, hf_tgt=hf_tgt)
 
 
 def grow_region(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
@@ -713,6 +880,10 @@ def grow_region(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
     seed_img = np.zeros((cy1 - cy0, cx1 - cx0), np.uint8)
     cv2.fillPoly(seed_img, [(np.round(seed_poly).astype(np.int32)
                              - np.int32([cx0, cy0]))], 1)
+    # 注：曾尝试用积分图把种子占用/有效像素门控向量化；在 32MP 大窗口上
+    # cv2.integral 全窗口扫描 + fancy-indexing 的 Python 开销反超逐块
+    # any()/sum()（profile：+0.16s integral、+0.08s astype、own tottime +0.39s），
+    # 故保留逐块门控（见 P1_GROW_NOTES.md §3 失败尝试）。
     acc = np.zeros((nby, nbx), bool)
     for bj in range(nby):
         y0 = wy0 + bj * blk - cy0
@@ -734,22 +905,26 @@ def grow_region(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
             if pear >= corr_thr:
                 acc[bj, bi] = True
                 continue
-            ra = np.argsort(np.argsort(a)).astype(np.float64)
-            rb = np.argsort(np.argsort(b)).astype(np.float64)
+            # 秩 = 排序序的逆置换：一次 argsort + 散射赋值。旧式
+            # argsort(argsort(x)) 的结果只依赖同一个排序序 o（含 ties 时
+            # 平局按 o 的顺序获得连续秩），故二者整数结果逐位相同；
+            # 秩值 0..n-1 在 float64 中精确，后续浮点路径不变。
+            _oa = np.argsort(a)
+            ra = np.empty(a.shape, np.float64)
+            ra[_oa] = np.arange(a.size, dtype=np.float64)
+            _ob = np.argsort(b)
+            rb = np.empty(b.shape, np.float64)
+            rb[_ob] = np.arange(b.size, dtype=np.float64)
             ra -= ra.mean()
             rb -= rb.mean()
             dr = float(np.sqrt((ra * ra).sum() * (rb * rb).sum()))
             if dr > 1e-6 and float((ra * rb).sum() / dr) >= 0.85:
                 acc[bj, bi] = True
-    # 只留与种子连通的域
-    n_lab, lab = cv2.connectedComponents(acc.astype(np.uint8), 8)
-    keep_labs = set()
-    for bj in range(nby):
-        for bi in range(nbx):
-            if acc[bj, bi] and lab[bj, bi] > 0:
-                keep_labs.add(int(lab[bj, bi]))
-    comp = np.isin(lab, list(keep_labs)).astype(np.uint8) if keep_labs \
-        else acc.astype(np.uint8)
+    # 只留与种子连通的域：acc 中为 True 的格子必属于某个非 0 连通域，
+    # 旧实现收集的 keep_labs 就是 acc 中出现过的全部 label，
+    # isin(lab, keep_labs) 恒等于 acc（恒等变换）——直接使用 acc，
+    # 省 1 次 connectedComponents + 2×nbx×nby Python 循环 + list/isin 构造。
+    comp = acc.astype(np.uint8)
     # 填洞：内部平坦/无像素块计入（复制视野的黑底也是复制内容）
     padded = np.zeros((nby + 2, nbx + 2), np.uint8)
     padded[1:-1, 1:-1] = comp
@@ -761,12 +936,16 @@ def grow_region(chA: np.ndarray, chB: np.ndarray, M: np.ndarray,
         return None
     up = cv2.resize(filled.astype(np.float32), (nbx * blk, nby * blk),
                     interpolation=cv2.INTER_NEAREST)
-    canvas = np.zeros((hB, wB), np.uint8)
-    canvas[wy0:wy0 + nby * blk, wx0:wx0 + nbx * blk] = (up * 255).astype(np.uint8)
+    # 窗口画布（仅 (nby*blk, nbx*blk) 非零）：旧版在 hB×wB 全帧画布上
+    # findContours，32MP 图每图 38 次纯扫零。整数偏移加回全帧坐标
+    # （偏移 <= 图幅，float32 精确）；findContours/approxPolyDP 的判定
+    # 只依赖相对坐标，故轮廓点/面积与全帧版本逐位相同。
+    canvas = (up * 255).astype(np.uint8)
     cnts, _ = cv2.findContours(canvas, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not cnts:
         return None
-    cnt = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float32)
+    cnt = (max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float32)
+           + np.float32([wx0, wy0]))
     if len(cnt) < 3:
         return None
     cnt = cv2.approxPolyDP(cnt, 0.008 * cv2.arcLength(cnt, True), True).reshape(-1, 2)
@@ -1165,6 +1344,242 @@ def _dedupe_clusters(clusters: list[dict], reproj: float = 3.0) -> list[dict]:
     return kept
 
 
+# ---------------------------------------------------------------- 同迁移簇合并（验证之后）
+
+# 合并判据默认值（与 cc_config.DEFAULTS["intra"] 同值——本模块独立运行时不
+# import 配置模块）。overlap：源↔源、重复↔重复 两对多边形交集各占较小者面积
+# 的下限；resid：大簇模型解释小簇匹配点的中位残差上限（检测坐标系 px，
+# = 2×RANSAC 容差，与 _dedupe_clusters 的"变换一致"同口径）。
+_MERGE_OVERLAP = 0.05
+_MERGE_RESID_PX = 6.0
+
+
+def _poly_overlap_min(pa: np.ndarray, pb: np.ndarray) -> float:
+    """两多边形交集面积 / 较小者面积（栅格法：联合 bbox 窗口内各 fillPoly 一张
+    再按元素与；分子分母同用栅格计数，比值口径一致）。包围盒不交直接返回 0。"""
+    pa = np.asarray(pa, np.float64)
+    pb = np.asarray(pb, np.float64)
+    if (pa[:, 0].max() < pb[:, 0].min() or pb[:, 0].max() < pa[:, 0].min()
+            or pa[:, 1].max() < pb[:, 1].min() or pb[:, 1].max() < pa[:, 1].min()):
+        return 0.0
+    x0 = int(np.floor(min(pa[:, 0].min(), pb[:, 0].min()))) - 1
+    y0 = int(np.floor(min(pa[:, 1].min(), pb[:, 1].min()))) - 1
+    x1 = int(np.ceil(max(pa[:, 0].max(), pb[:, 0].max()))) + 2
+    y1 = int(np.ceil(max(pa[:, 1].max(), pb[:, 1].max()))) + 2
+    w, h = x1 - x0, y1 - y0
+    if w < 1 or h < 1:
+        return 0.0
+    a = np.zeros((h, w), np.uint8)
+    b = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(a, [np.round(pa - [x0, y0]).astype(np.int32)], 1)
+    cv2.fillPoly(b, [np.round(pb - [x0, y0]).astype(np.int32)], 1)
+    na, nb = int(a.sum()), int(b.sum())
+    if na == 0 or nb == 0:
+        return 0.0
+    return float((a & b).sum()) / min(na, nb)
+
+
+def _union_polygon(polys: list[np.ndarray], W: int, H: int) -> np.ndarray | None:
+    """多个互相重叠的多边形 → 单一外轮廓：联合 bbox 窗口内栅格并集，取最大
+    外轮廓后 approxPolyDP 化简。化简容差取成员自身的口径（0.008×最大成员
+    周长，与 grow_region 一致；不按并集周长——那会比成员更粗），下限 1.5px
+    压掉栅格阶梯。并集若不连片（最大轮廓 < 90% 并集面积，理论不应发生）
+    退回全部顶点的凸包兜底。"""
+    polys = [np.asarray(p, np.float32).reshape(-1, 2) for p in polys]
+    pts = np.vstack(polys)
+    x0 = max(0, int(np.floor(pts[:, 0].min())) - 2)
+    y0 = max(0, int(np.floor(pts[:, 1].min())) - 2)
+    x1 = min(W, int(np.ceil(pts[:, 0].max())) + 3)
+    y1 = min(H, int(np.ceil(pts[:, 1].max())) + 3)
+    w, h = x1 - x0, y1 - y0
+    out = None
+    if w > 0 and h > 0:
+        mask = np.zeros((h, w), np.uint8)
+        for p in polys:
+            cv2.fillPoly(mask, [np.round(p - [x0, y0]).astype(np.int32)], 255)
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if cnts:
+            cnt = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float32)
+            if cv2.contourArea(cnt.reshape(-1, 1, 2)) >= 0.9 * cv2.countNonZero(mask) \
+                    and len(cnt) >= 3:
+                eps = max(1.5, 0.008 * max(cv2.arcLength(p, True) for p in polys))
+                approx = cv2.approxPolyDP(cnt, eps, True).reshape(-1, 2)
+                out = (approx if len(approx) >= 3 else cnt) + np.float32([x0, y0])
+    if out is None:
+        hull = cv2.convexHull(pts.astype(np.float32)).reshape(-1, 2)
+        if len(hull) < 3:
+            return None
+        out = hull
+    out[:, 0] = np.clip(out[:, 0], 0.0, float(W))
+    out[:, 1] = np.clip(out[:, 1], 0.0, float(H))
+    return out
+
+
+def _match_residual(M: np.ndarray, p1: np.ndarray, p2: np.ndarray) -> float:
+    return float(np.median(np.linalg.norm(transform_points(M, p1) - p2, axis=1)))
+
+
+def merge_shift_clusters(results: list[dict], W: int, H: int,
+                         overlap_thr: float = _MERGE_OVERLAP,
+                         resid_px: float = _MERGE_RESID_PX,
+                         scale: float = 1.0) -> tuple[list[dict], list[dict]]:
+    """图内同迁移簇合并（2026-12-28，作用于验证之后的记录）。同一复制操作
+    常被拆成多簇报出（跨通道各找到一部分、比值阶梯不同档位各抽到一块、区域
+    增长边界不同），用户要的是"一片重复 = 一簇"。verified 簇两两满足即并组：
+      ① 物理重叠：源↔源、重复↔重复 两对多边形交集各 ≥ overlap_thr×较小者
+         面积（两侧都要求——保证并集在两侧各自连成一片；链式复制 A→B 与
+         B→C 只在交叉角色上重叠，不满足①，不合并）；
+      ② 迁移一致：内点多的一方的模型解释另一方匹配点（matches_sample 抽样）
+         的中位残差 < resid_px/scale（容差定义在检测坐标系，scale=升采样倍率；
+         平手时取双向较小者）。纯平移下即"方向与距离都一致"；旋转/缩放副本
+         按同一变换自然推广。
+    方向对齐：另一簇取正向（源→重复）或反向（重复→源——自匹配会把同一对
+    区域以 A→B / B→A 各报一簇，_dedupe_clusters 只处理包围盒 IoU>0.6 的
+    那部分），正向优先。
+    分组用并查集（单链：A~B、B~C 同组，结果与处理顺序无关）。每组主簇 =
+    内点最多者（平手取簇号小者）：模型/矩阵/变体/通道/NCC 沿用主簇（各成员
+    均已独立过闸），内点数求和，比值阈值取最松，源/重复多边形取各成员按主簇
+    方向对齐后的栅格并集，连线抽样拼接（≤300，等距抽），被并入成员记入
+    merged_from。未合并的记录（含未过闸簇）原样原位保留。全程无 RNG。
+    返回 (新记录列表, 合并日志列表)。"""
+    idx = [k for k, r in enumerate(results) if r.get('verified')]
+    if len(idx) < 2:
+        return list(results), []
+    tol = float(resid_px) / float(scale)
+    geo: dict[int, tuple] = {}
+    for k in idx:
+        r = results[k]
+        ms = np.asarray(r.get('matches_sample') or [], np.float32).reshape(-1, 4)
+        geo[k] = (np.asarray(r['dup_polygon_mapped_back'], np.float32).reshape(-1, 2),
+                  np.asarray(r['dup_polygon_in_image'], np.float32).reshape(-1, 2),
+                  ms[:, :2], ms[:, 2:4], np.asarray(r['matrix'], np.float64))
+
+    # 并查集 + 邻接（方向奇偶：0=同向，1=反向）
+    parent = {k: k for k in idx}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    adj: dict[int, list[tuple[int, int]]] = {k: [] for k in idx}
+    edge_info: dict[tuple[int, int], dict] = {}
+    for ii in range(len(idx)):
+        a = idx[ii]
+        pa, pb, p1a, p2a, Ma = geo[a]
+        if len(p1a) == 0:
+            continue
+        for jj in range(ii + 1, len(idx)):
+            b = idx[jj]
+            qa, qb, p1b, p2b, Mb = geo[b]
+            if len(p1b) == 0:
+                continue
+            hit = None
+            for flip, (sj, tj) in enumerate(((qa, qb), (qb, qa))):
+                ov_s = _poly_overlap_min(pa, sj)
+                if ov_s < overlap_thr:
+                    continue
+                ov_t = _poly_overlap_min(pb, tj)
+                if ov_t < overlap_thr:
+                    continue
+                if flip:
+                    Mb_o = invert_model(Mb)
+                    if Mb_o is None:
+                        continue
+                    p1b_o, p2b_o = p2b, p1b
+                else:
+                    Mb_o, p1b_o, p2b_o = Mb, p1b, p2b
+                if results[a]['inliers'] > results[b]['inliers']:
+                    resid = _match_residual(Ma, p1b_o, p2b_o)
+                elif results[b]['inliers'] > results[a]['inliers']:
+                    resid = _match_residual(Mb_o, p1a, p2a)
+                else:
+                    resid = min(_match_residual(Ma, p1b_o, p2b_o),
+                                _match_residual(Mb_o, p1a, p2a))
+                if resid < tol:
+                    hit = dict(flip=flip, ov_src=ov_s, ov_tgt=ov_t, resid=resid)
+                    break
+            if hit is None:
+                continue
+            adj[a].append((b, hit['flip']))
+            adj[b].append((a, hit['flip']))
+            edge_info[(a, b)] = hit
+            ra_, rb_ = find(a), find(b)
+            if ra_ != rb_:
+                parent[rb_] = ra_
+    groups: dict[int, list[int]] = {}
+    for k in idx:
+        groups.setdefault(find(k), []).append(k)
+
+    new_results = list(results)
+    merges: list[dict] = []
+    for root in sorted(groups, key=lambda t: min(groups[t])):
+        members = groups[root]
+        if len(members) < 2:
+            continue
+        members = sorted(members, key=lambda k: (-results[k]['inliers'],
+                                                results[k]['cluster']))
+        prim = members[0]
+        # 主簇方向对齐：沿邻接 BFS 取方向奇偶（自反变换下两条路径奇偶可不同，
+        # 两种对齐几何等价，BFS 序保证结果确定）；via 记录并入所经的边
+        orient = {prim: 0}
+        via: dict[int, tuple] = {}
+        queue = [prim]
+        while queue:
+            t = queue.pop(0)
+            for nb, fl in sorted(adj[t]):
+                if nb not in orient:
+                    orient[nb] = orient[t] ^ fl
+                    via[nb] = (t, fl, edge_info[(min(t, nb), max(t, nb))])
+                    queue.append(nb)
+        rp = dict(results[prim])
+        src_polys, tgt_polys, src_pts, tgt_pts, absorbed = [], [], [], [], []
+        for k in members:
+            r = results[k]
+            pa, pb, p1, p2, M = geo[k]
+            if orient.get(k, 0):
+                pa, pb, p1, p2 = pb, pa, p2, p1
+            src_polys.append(pa)
+            tgt_polys.append(pb)
+            src_pts.append(p1)
+            tgt_pts.append(p2)
+            if k == prim:
+                continue
+            link = via[k][2]
+            absorbed.append(dict(
+                cluster=r['cluster'], channel=r['channel'], variant=r['variant'],
+                model=r['model'], inliers=r['inliers'],
+                ratio_threshold=r['ratio_threshold'],
+                structure_ncc=r['structure_ncc'],
+                structure_rank_ncc=r['structure_rank_ncc'],
+                orientation='inverse' if orient.get(k, 0) else 'same',
+                residual_px=round(_match_residual(geo[prim][4], p1, p2), 3),
+                overlap_src=round(link['ov_src'], 3),
+                overlap_tgt=round(link['ov_tgt'], 3)))
+        poly_src = _union_polygon(src_polys, W, H)
+        poly_tgt = _union_polygon(tgt_polys, W, H)
+        if poly_src is None or poly_tgt is None:
+            continue
+        rp['inliers'] = int(sum(results[k]['inliers'] for k in members))
+        rp['ratio_threshold'] = float(max(results[k]['ratio_threshold'] for k in members))
+        rp['region_grown'] = bool(any(results[k]['region_grown'] for k in members))
+        rp['dup_polygon_mapped_back'] = [[float(v) for v in p] for p in poly_src]
+        rp['dup_polygon_in_image'] = [[float(v) for v in p] for p in poly_tgt]
+        rp['dup_area_frac_of_image'] = round(poly_area(poly_tgt) / (W * H), 4)
+        allm = np.vstack([np.hstack([a_, b_])
+                          for a_, b_ in zip(src_pts, tgt_pts)])
+        if len(allm) > 300:
+            allm = allm[::int(np.ceil(len(allm) / 300))][:300]
+        rp['matches_sample'] = [[float(v) for v in row] for row in allm]
+        rp['merged_from'] = absorbed
+        for k in members[1:]:
+            new_results[k] = None
+        new_results[prim] = rp
+        merges.append(dict(cluster=rp['cluster'], absorbed=absorbed))
+    return [r for r in new_results if r is not None], merges
+
+
 def render_cross_overview(bgr: np.ndarray, results: list[dict], outdir: Path,
                           max_dim: int = 3000, max_lines: int = 160) -> list[dict]:
     """交叉重复总览图：所有 verified 簇画在同一张画布——每簇独立色相的
@@ -1265,18 +1680,42 @@ def render_cross_overview(bgr: np.ndarray, results: list[dict], outdir: Path,
 
 _JOB_SEED = 20260927
 _POOL = None
+# CPU KNN 磁盘缓存（P1-2）：worker 内保存用大 budget 只写不淘汰（磁盘级 LRU
+# 由主进程的受预算实例统一负责，避免 worker 并发误删）；句柄按 root 复用，
+# 免每个作业重新扫描缓存目录。
+_WORKER_CACHE_BUDGET = 1 << 62
+_WORKER_CACHES: dict = {}
+
+
+def _worker_cache(root: str):
+    """worker 侧 DiskFeatCache 句柄（按 root 模块级复用）。"""
+    import cc_diskcache as ccd
+    cache = _WORKER_CACHES.get(root)
+    if cache is None:
+        cache = ccd.DiskFeatCache(root, _WORKER_CACHE_BUDGET)
+        _WORKER_CACHES[root] = cache
+    return cache
 
 
 def _match_kernel(payload):
     """图内自匹配的 CPU 路径内核（可在子进程运行）：匹配 + 迭代 RANSAC
     一体。KNN 是内存带宽型计算，单进程跑不满——纯 CPU 设备下整段进池
     并行（等价旧 _job_kernel 形态，确定性同源）；池内永不触碰 CUDA。
-    GPU 设备走 _ransac_kernel（KNN 在主进程单持有者完成）。"""
+    GPU 设备走 _ransac_kernel（KNN 在主进程单持有者完成）。
+    payload 尾部可选携带 (cache_root, fkey, ns)：CPU KNN 磁盘缓存（P1-2），
+    算完 KNN 原始观测即在 worker 内落盘；缓存失败绝不影响主流程。"""
     cv2.setRNGSeed(_JOB_SEED)
     (deA, ptsA, deB, ptsB, variant, shape, W_, H_, diag,
-     min_dist, min_inliers) = payload
+     min_dist, min_inliers) = payload[:11]
     ia, ib, rt = _cross_self_match(deA, ptsA, deB, ptsB, min_dist,
                                    use_cuda=False)
+    if len(payload) > 11:
+        cache_root, fkey, ns = payload[11:14]
+        try:
+            _worker_cache(cache_root).save(fkey, "knn_match", ns,
+                                           ia=ia, ib=ib, rt=rt)
+        except Exception:  # noqa: BLE001  缓存只加速，绝不影响主流程
+            pass
     return _extract_clusters(ia, ib, rt, ptsA, ptsB, shape, W_, H_,
                              variant, diag, min_inliers)
 
@@ -1342,7 +1781,9 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
                  mask: np.ndarray | None = None,
                  preloaded: tuple | None = None,
                  progress=None, disk_cache=None, cache_ns: str = "",
-                 fkey: str | None = None) -> dict:
+                 fkey: str | None = None, merge: bool = True,
+                 merge_overlap: float = _MERGE_OVERLAP,
+                 merge_resid_px: float = _MERGE_RESID_PX) -> dict:
     """整图免分割检测：SIFT 自匹配 + 迭代 RANSAC 多簇抽取 + 结构像素 NCC。
     底色/透明/文字区块在特征提取与像素验证两层都被排除。
     mask：外部注入的扩展自然图像掩膜（bool，True=保留；阶段 3——引擎
@@ -1351,7 +1792,9 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
     device：'auto'（torch+CUDA 可用则 GPU 精确 KNN，否则 CPU numpy 精确 KNN）
     /'cpu'/'cuda'。GPU 只在本进程使用（单持有者）。
     preloaded：(bgr, alpha|None)——引擎侧像素缓存的解码结果，免去本函数
-    再读一次盘（32MP PNG 解码一次 ~1-2s）；None 时自行读取。"""
+    再读一次盘（32MP PNG 解码一次 ~1-2s）；None 时自行读取。
+    merge：验证之后做同迁移簇合并（merge_shift_clusters），阈值来自
+    merge_overlap / merge_resid_px（引擎侧由配置 [intra] 节注入）。"""
     if preloaded is not None and preloaded[0] is not None:
         bgr, alpha = preloaded[0], preloaded[1]
     else:
@@ -1409,9 +1852,7 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
         if de is None or len(kp) == 0:
             return name, variant, (np.zeros((0, 2), np.float32),
                                    np.zeros((0, 128), np.float32))
-        sel = [i for i, k in enumerate(kp)
-               if km[int(k.pt[1] + 0.5), int(k.pt[0] + 0.5)]]
-        return name, variant, (np.float32([kp[i].pt for i in sel]), de[sel])
+        return name, variant, _kp_pts_de(kp, de, km)
 
     det_jobs = [(name, ch, variant, flip)
                 for name, ch in chans
@@ -1465,12 +1906,43 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
     #     实测 313s）；匹配+抽簇整段进池（_match_kernel，等价旧形态，
     #     池内永不触碰 CUDA），多进程并行吃满带宽。
     if use_cuda:
+        # KNN 原始观测磁盘缓存（P1-1，合规：确定性特征产物）：_cross_self_match
+        # 结果只依赖 输入特征(fkey × cache_ns 覆盖 SIFT/掩膜参数与库版本) ×
+        # 作业(na->nb,variant) × min_dist/topk × 设备，命中即免 32MP 18 作业
+        # ~2.3s 的 GPU KNN；RANSAC/NCC 等阈值判定仍每次现算，不缓存。
+        knn_tag = "cuda"
+        if disk_cache is not None and cache_ns and fkey:
+            try:
+                import torch as _torch
+                knn_tag = (f"cuda|torch{_torch.__version__}"
+                           f"|{_torch.cuda.get_device_name(0)}")
+            except Exception:  # noqa: BLE001  仅用于键标签，失败退回 cuda
+                knn_tag = "cuda"
+        knn_topk = 3
+        knn_hits = 0
         match_results = []
         for na, nb, variant in jobs:
             ptsA, deA = feats[na]['direct']
             ptsB, deB = feats[nb][variant]
-            match_results.append(_cross_self_match(deA, ptsA, deB, ptsB,
-                                                   min_dist, use_cuda=True))
+            ns = None
+            if disk_cache is not None and cache_ns and fkey:
+                ns = (f"{cache_ns}|{na}->{nb}|{variant}"
+                      f"|md={min_dist:.6f}|topk={knn_topk}"
+                      f"|dev={knn_tag}|impl=v1")
+                d = disk_cache.load(fkey, "knn_match", ns)
+                if (d is not None and {"ia", "ib", "rt"} <= set(d)
+                        and len(d["ia"]) == len(d["ib"]) == len(d["rt"])):
+                    match_results.append((d["ia"], d["ib"], d["rt"]))
+                    knn_hits += 1
+                    continue
+            res = _cross_self_match(deA, ptsA, deB, ptsB, min_dist,
+                                    topk=knn_topk, use_cuda=True)
+            match_results.append(res)
+            if ns is not None:
+                disk_cache.save(fkey, "knn_match", ns,
+                                ia=res[0], ib=res[1], rt=res[2])
+        if knn_hits:
+            print(f"[KNN] 磁盘缓存命中 {knn_hits}/{len(jobs)}（调参重跑免 KNN）")
         payloads = [(ia, ib, rt, feats[j[0]]['direct'][0],
                      feats[j[1]][j[2]][0], j[2], shape, W, H, diag,
                      min_inliers)
@@ -1481,11 +1953,51 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
         # 模式多次 detect_whole 复用，免重复 spawn）。
         job_results = _pool_submit(payloads, _ransac_kernel)
     else:
-        payloads = [(feats[j[0]]['direct'][1], feats[j[0]]['direct'][0],
-                     feats[j[1]][j[2]][1], feats[j[1]][j[2]][0],
-                     j[2], shape, W, H, diag, min_dist, min_inliers)
-                    for j in jobs]
-        job_results = _pool_submit(payloads, _match_kernel)
+        # CPU 路径 KNN 磁盘缓存（P1-2，exe/CPU 用户调参重跑）：KNN 原始观测与
+        # GPU 路径同 kind、同键结构（dev=cpu）。命中作业改走 _ransac_kernel
+        # 小载荷——跳过描述子 pickle（1MP 每作业数 MB）直接抽簇；未命中作业
+        # 仍走 _match_kernel，并在池子 worker 内算完 KNN 即落盘。两批分别
+        # 保序提交、按 jobs 原序回填：每作业开头重置 RNG 种子，结果与调度/
+        # 分批无关（与串行逐位一致）。
+        cpu_hits = 0
+        hit_pos: list[int] = []
+        hit_payloads: list[tuple] = []
+        miss_pos: list[int] = []
+        miss_payloads: list[tuple] = []
+        cache_root = str(disk_cache.root) if disk_cache is not None else ""
+        for pos, (na, nb, variant) in enumerate(jobs):
+            ptsA, deA = feats[na]['direct']
+            ptsB, deB = feats[nb][variant]
+            ns = None
+            if disk_cache is not None and cache_ns and fkey:
+                ns = (f"{cache_ns}|{na}->{nb}|{variant}"
+                      f"|md={min_dist:.6f}|topk=3|dev=cpu|impl=v1")
+                d = disk_cache.load(fkey, "knn_match", ns)
+                if (d is not None and {"ia", "ib", "rt"} <= set(d)
+                        and len(d["ia"]) == len(d["ib"]) == len(d["rt"])):
+                    hit_pos.append(pos)
+                    hit_payloads.append(
+                        (d["ia"], d["ib"], d["rt"], ptsA, ptsB, variant,
+                         shape, W, H, diag, min_inliers))
+                    cpu_hits += 1
+                    continue
+            miss_pos.append(pos)
+            base = (deA, ptsA, deB, ptsB, variant, shape, W, H, diag,
+                    min_dist, min_inliers)
+            miss_payloads.append(
+                base + ((cache_root, fkey, ns) if ns is not None else ()))
+        job_results: list = [None] * len(jobs)
+        if hit_payloads:
+            for pos, res in zip(hit_pos,
+                                _pool_submit(hit_payloads, _ransac_kernel)):
+                job_results[pos] = res
+        if miss_payloads:
+            for pos, res in zip(miss_pos,
+                                _pool_submit(miss_payloads, _match_kernel)):
+                job_results[pos] = res
+        if cpu_hits:
+            print(f"[KNN] 磁盘缓存命中 {cpu_hits}/{len(jobs)}"
+                  f"（CPU 池，调参重跑免 KNN）")
     if progress:
         progress(0.60, f"几何抽取完成（{sum(len(c) for c in job_results)} 簇）")
     raw = []
@@ -1681,6 +2193,51 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
                 results.append(sub_rec)
             next_id += 1
 
+    # 同迁移簇合并（⑧d）：在全部验证结束之后做——合并只读记录、不消耗 RNG，
+    # 上游（抽簇/验证/分裂复验）的 RNG 消耗序列与结果逐位不变。
+    merges: list[dict] = []
+    if merge:
+        results, merges = merge_shift_clusters(
+            results, W0, H0, overlap_thr=merge_overlap,
+            resid_px=merge_resid_px, scale=up)
+    for mg in merges:
+        for ab in mg['absorbed']:
+            print(f"[合并] 簇{mg['cluster']} ← 簇{ab['cluster']}"
+                  f"（{ab['channel']}/{ab['variant']}，"
+                  f"{'反向' if ab['orientation'] == 'inverse' else '同向'}对齐；"
+                  f"源区重叠 {ab['overlap_src']:.0%}、重复区重叠 {ab['overlap_tgt']:.0%}；"
+                  f"主簇模型对其匹配点残差 {ab['residual_px']:.2f}px）")
+    if merges:
+        print(f"[合并] 共 {len(merges)} 组、并入 {sum(len(m['absorbed']) for m in merges)} 簇")
+        if progress:
+            progress(0.985, f"同迁移簇合并 {len(merges)} 组")
+        if make_views:
+            # 逐簇连线图/区域图按合并后记录重绘；被并入簇的旧图删除
+            by_id = {r['cluster']: r for r in results}
+            for mg in merges:
+                rec = by_id[mg['cluster']]
+                for ab in mg['absorbed']:
+                    for name in (f"整图连线_簇{ab['cluster']}.png",
+                                 f"整图重复区域_簇{ab['cluster']}.png"):
+                        (outdir / name).unlink(missing_ok=True)
+                ncc = rec['structure_ncc']
+                ms = np.asarray(rec['matches_sample'], np.float32).reshape(-1, 4)
+                vis = draw_matches(bgr0.copy(), ms[:, :2], ms[:, 2:4], (0, 0), (0, 0))
+                put_label(vis, f"cluster{rec['cluster']}  {rec['channel']}/{rec['variant']}  "
+                               f"inliers={rec['inliers']}"
+                               + (f"  NCC={ncc:.3f}" if ncc is not None else "")
+                               + f"  merged x{1 + len(mg['absorbed'])}", (10, 26))
+                imwrite_cn(outdir / f"整图连线_簇{rec['cluster']}.png", vis)
+                reg = bgr0.copy()
+                polyA = np.asarray(rec['dup_polygon_mapped_back'], np.float32)
+                polyB = np.asarray(rec['dup_polygon_in_image'], np.float32)
+                reg = draw_poly_filled(reg, polyA, (0, 0), (255, 0, 0), 0.18)
+                reg = draw_poly_filled(reg, polyB, (0, 0), (0, 0, 255), 0.22)
+                put_label(reg, f"dup region #{rec['cluster']}  "
+                               f"{rec['dup_area_frac_of_image'] * 100:.1f}% of image"
+                               f" (merged x{1 + len(mg['absorbed'])})", (10, 26))
+                imwrite_cn(outdir / f"整图重复区域_簇{rec['cluster']}.png", reg)
+
     cross = render_cross_overview(bgr0, results, outdir) if make_views else []
     for g in cross:
         print(f"[交叉] 区域组: 簇{g['clusters']} 共享 {g['n_regions']} 个区域 "
@@ -1697,7 +2254,8 @@ def detect_whole(image_path: Path, outdir: Path, min_inliers: int = 16,
                   method='SIFT self-match(excl. background/text/transparent)'
                          '+Lowe ratio ladder+iterative MAGSAC(homography/affine) clusters'
                          '+mirror variants+trivial-self rejection+spread check'
-                         + ('+structure-pixel NCC verify' if verify else ''))
+                         + ('+structure-pixel NCC verify' if verify else '')
+                         + ('+same-shift cluster merge' if merge else ''))
     (outdir / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2),
                                         encoding='utf-8')
     print(f"[输出] {outdir}")
@@ -1988,6 +2546,8 @@ def main():
     ap.add_argument("--ncc-thr", type=float, default=0.8,
                     help="像素验证 NCC 门槛（检出筛选，人为可调；rank 阈随动 +0.05）")
     ap.add_argument("--no-verify", action="store_true", help="跳过结构像素 NCC 确认")
+    ap.add_argument("--no-merge", action="store_true",
+                    help="关闭同迁移簇合并（默认开启：已验证簇区域物理重叠且迁移一致即并为一簇）")
     ap.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto",
                     help="KNN 匹配设备：auto=有 torch+CUDA 就用 GPU（精确 KNN），"
                          "否则 FLANN；cpu=强制 FLANN；cuda=强制 GPU（无则报错）")
@@ -2027,7 +2587,7 @@ def main():
                 raise SystemExit("--device cuda 需要 torch 且 CUDA 可用")
         detect_whole(image_path, outdir, args.min_inliers,
                      verify=not args.no_verify, device=args.device,
-                     ncc_thr=args.ncc_thr)
+                     ncc_thr=args.ncc_thr, merge=not args.no_merge)
     else:
         outdir = Path(args.outdir) if args.outdir else image_path.parent / f"{image_path.stem}_dup_result"
         panels = parse_panels(args.panels) if args.panels else None
