@@ -3,6 +3,10 @@ __pycache__/
 build_pyinstaller/
 build/
 dist/
+dist_onedir/
+dist_runtime/
+build_server/
+build_onedir_server/
 app/node_modules/
 *.log
 .mimosa/
@@ -12,3 +16,48 @@ app/.mimosa/
 selftest_out/
 _featuredb/
 _testset/
+
+# P0/POC 验收产物（体积大，不入库；说明文档与脚本仍在 perf_research/）
+perf_research/data/
+perf_research/ref/
+perf_research/acceptance/
+perf_research/lead_tmp/
+perf_research/fixer_tests/out*/
+perf_research/server_tests/out*/
+perf_research/p1_bench/
+perf_research/p1_sift/out*/
+perf_research/p1_sift/siml_input/
+perf_research/p1_engine/out/
+perf_research/p1_grow/cap_out_*/
+perf_research/p1_grow/cases/
+
+# ---- Tauri 桌面壳（app-tauri/）----
+app-tauri/target/
+app-tauri/node_modules/
+app-tauri/package-lock.json
+
+# ---- Windows 安装包构建产物（installer/）----
+dist_installer/
+installer/stage/
+installer/_test_install/
+installer/test_install_screenshot.png
+installer/test_install_smoke.json*
+
+# ---- 本地验证数据与产物（体积大、可再生；脚本与说明入库）----
+_bench/subset/
+_bench/forensic_ref/*
+!_bench/forensic_ref/*.py
+!_bench/forensic_ref/*.js
+perf_research/p1b_lib/out/
+
+# ---- 成品媒体与截图素材（体积大；重建脚本与说明入库，成品单独分发）----
+docs/**/*.mp4
+docs/**/*.pptx
+docs/**/*.png
+docs/**/*.jpg
+
+# ---- agent 运行时与计划（skill 本体 .agents/skills/ 入库）----
+.zcode/
+
+# ---- Tauri 自动生成的 schema ----
+app-tauri/gen/

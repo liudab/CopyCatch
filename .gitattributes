@@ -1,0 +1,30 @@
+# 统一换行：仓库内一律存 LF，避免跨平台（Windows 开发 / macOS 构建）出现 CRLF 差异
+* text=auto
+
+# 脚本与源码：工作区也用 LF（.sh 在 macOS/Linux 上必须 LF）
+*.sh    text eol=lf
+*.py    text eol=lf
+*.js    text eol=lf
+*.mjs   text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.rs    text eol=lf
+*.toml  text eol=lf
+*.html  text eol=lf
+*.css   text eol=lf
+
+# Windows 专用脚本保持 CRLF
+*.ps1   text eol=crlf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.iss   text eol=crlf
+
+# 二进制不要做换行转换
+*.png   binary
+*.jpg   binary
+*.ico   binary
+*.zip   binary
+*.exe   binary
+*.mp4   binary
+*.pptx  binary
+*.docx  binary

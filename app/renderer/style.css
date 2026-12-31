@@ -1,17 +1,27 @@
 /* ============================================================================
-   CopyCatch 界面样式（液态玻璃）
+   CopyCatch 界面样式（液态玻璃 v2 —— LabPan 设计系统移植）
    ----------------------------------------------------------------------------
-   参考 ainice-fence/docs/ui-design-spec.md：iOS 式圆角 + 半透明分层，
-   面板浮在颜色上。四条构成要素：body::before 渐变团铺底 / 玻璃面板
-   （--panel + backdrop-filter）/ 浮层用实心底（--panel-solid）/ 一切圆角。
+   依据 LabPan《UI复现说明》§4.5/§5 的玻璃设计系统重做（Electron 版）：
+   - 圆角体系（§4.5）：--radius-xs 10 / --radius-sm 12 / --radius-m 14 /
+     --radius-l 24 / --radius-xl 28 / --window-radius 26，控件→卡片→弹窗逐级放大；
+   - 三层玻璃（§5.1/§5.2）：--glass-soft（顶栏/侧栏/页签条，贴边 chrome）→
+     --glass（浮起卡片）→ --glass-strong（弹窗/下拉浮层）；
+   - 玻璃边缘：亮色描边 --glass-border + 顶部 1px 内高光 --glass-inner；
+   - 滤镜令牌：--glass-filter（chrome 24px / 饱和 1.85~1.9x）与 --card-filter
+     （卡片 16px / 1.5x——§5.3 性能纪律：卡片数量多，模糊半径收敛）；
+   - 统一过渡：--transition 220ms cubic-bezier(0.22, 1, 0.36, 1)。
 
-   令牌两条铁律（规范 §2.2）：
-   - 组件里零硬编码色值——颜色只来自 :root 令牌；新颜色 = 先进词表再用。
+   透明磨砂（§2/§3）：#app-shell 为窗口壳，26px 圆角由 CSS clip-path 裁切；
+   .window-backdrop 是主进程截取的桌面图层（blur 自绘磨砂，不用系统 Acrylic，
+   外观与焦点无关）；#app-shell::before 雾面层画主题底色与渐变团。
+   降级链（§7）：html:not(.backdrop-ready) 时雾面为实底、窗口无圆角、玻璃
+   用加浓一档的底色——浏览器预览 / 截屏失败 / 设置关闭时观感即实底窗口。
+
+   令牌两条铁律不变：
+   - 组件里零硬编码色值——颜色只来自令牌；新颜色 = 先进词表再用。
    - 数据语义色不换色相，只调明暗（浅色主题把明度压暗一档保对比度）。
 
-   层级（防遮挡，2026-10-09 用户要求"缩放按钮和选项不能被其他按钮遮挡"）：
-   #app-topbar 30 < .pop-menu__list 60 < #detail-modal 100。
-   顶栏不经任何 overflow 裁剪，下拉列表绝对定位在顶栏之上。
+   层级（防遮挡）：#app-topbar 30 < .pop-menu__list 60 < #detail-modal 100。
    ============================================================================ */
 
 :root, [data-theme="midnight"] {
@@ -20,14 +30,40 @@
   --blob-1: rgba(79, 140, 255, .16);
   --blob-2: rgba(55, 201, 139, .10);
   --blob-3: rgba(176, 124, 255, .12);
-  --panel: rgba(27, 34, 48, .62);
-  --panel-solid: #182030;
+
+  /* 三层玻璃（LabPan §5.1 深色版：蓝黑底 + 灰亮边） */
+  --glass-soft: rgba(16, 21, 34, .55);
+  --glass: rgba(23, 30, 46, .66);
+  --glass-strong: rgba(18, 24, 38, .90);
+  --glass-border: rgba(255, 255, 255, .16);
+  --glass-border-strong: rgba(255, 255, 255, .30);
+  --glass-highlight: rgba(255, 255, 255, .22);
+  --glass-inner: inset 0 1px 0 rgba(255, 255, 255, .09), inset 0 -1px 0 rgba(255, 255, 255, .03);
+  --glass-shadow: 0 12px 32px rgba(0, 0, 0, .38);
+  --glass-shadow-hover: 0 16px 40px rgba(0, 0, 0, .46);
+  --glass-blur: 24px;
+  --glass-saturate: 1.85;
+  --card-blur: 16px;
+  --card-saturate: 1.5;
+  --glass-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  --card-filter: blur(var(--card-blur)) saturate(var(--card-saturate));
+  /* 桌面透出时玻璃再透一档（§5.1 尺度：磨砂桌面已提供底层可读性） */
+  --glass-soft-live: rgba(16, 21, 34, .38);
+  --glass-live: rgba(23, 30, 46, .48);
+  --glass-strong-live: rgba(18, 24, 38, .84);
+  /* 雾面层：主题底色（RGB 与 alpha 分离——设置页"透明度"滑杆只调 --fog-a，
+     主题无关）；未就绪时退回实底 --bg。磨砂程度由 --frost-blur 控制（滑杆 0~42px） */
+  --fog-rgb: 15, 18, 24;
+  --fog-a-min: .22;
+  --fog-a-max: .90;
+  --window-fog: rgba(var(--fog-rgb), var(--fog-a, .58));
+
+  --panel-solid: #171e2c;
   --panel-2: rgba(255, 255, 255, .055);
   --panel-3: rgba(255, 255, 255, .095);
   --input: rgba(9, 13, 20, .55);
-  --topbar: rgba(14, 18, 26, .72);
-  --border: rgba(255, 255, 255, .09);
-  --border-strong: rgba(255, 255, 255, .18);
+  --border: rgba(255, 255, 255, .12);
+  --border-strong: rgba(255, 255, 255, .26);
   --text: #e9edf6;
   --text-2: #c6d0e2;
   --muted: #8ea0bf;
@@ -43,10 +79,16 @@
   --purple: #b07cff; --purple-bg: rgba(176, 124, 255, .14); --purple-border: rgba(176, 124, 255, .42);
   --viewer-bg: #0a0d13;
   --scrim: rgba(6, 9, 15, .62);
-  --shadow: 0 10px 30px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255, 255, 255, .05);
-  --shadow-pop: 0 16px 44px rgba(0, 0, 0, .5);
-  --radius-s: 8px; --radius-m: 12px; --radius-l: 16px; --radius-xl: 20px;
-  --blur: 22px;
+  --shadow: 0 12px 32px rgba(0, 0, 0, .38), inset 0 1px 0 rgba(255, 255, 255, .09);
+  --shadow-pop: 0 18px 48px rgba(0, 0, 0, .52);
+  --frost-blur: 28px;
+  --radius-xs: 10px;   /* 控件小圆角 */
+  --radius-sm: 12px;   /* 导航项 */
+  --radius-m: 14px;    /* 按钮 / 输入框 */
+  --radius-l: 24px;    /* 卡片 */
+  --radius-xl: 28px;   /* 弹窗 */
+  --window-radius: 26px;
+  --transition: 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 [data-theme="daylight"] {
@@ -55,14 +97,35 @@
   --blob-1: rgba(10, 122, 255, .10);
   --blob-2: rgba(20, 150, 78, .08);
   --blob-3: rgba(146, 96, 255, .09);
-  --panel: rgba(255, 255, 255, .66);
+
+  /* 三层玻璃（LabPan §5.1 浅色版：白底 + 亮白描边 + 蓝调软阴影） */
+  --glass-soft: rgba(255, 255, 255, .50);
+  --glass: rgba(255, 255, 255, .68);
+  --glass-strong: rgba(255, 255, 255, .86);
+  --glass-border: rgba(255, 255, 255, .62);
+  --glass-border-strong: rgba(255, 255, 255, .85);
+  --glass-highlight: rgba(255, 255, 255, .9);
+  --glass-inner: inset 0 1px 0 rgba(255, 255, 255, .55), inset 0 -1px 0 rgba(255, 255, 255, .12);
+  --glass-shadow: 0 12px 32px rgba(31, 45, 80, .10);
+  --glass-shadow-hover: 0 16px 40px rgba(31, 45, 80, .14);
+  --glass-blur: 24px;
+  --glass-saturate: 1.9;
+  --card-blur: 16px;
+  --card-saturate: 1.55;
+  --glass-soft-live: rgba(255, 255, 255, .36);
+  --glass-live: rgba(255, 255, 255, .52);
+  --glass-strong-live: rgba(255, 255, 255, .78);
+  --fog-rgb: 238, 241, 246;
+  --fog-a-min: .22;
+  --fog-a-max: .94;
+  --window-fog: rgba(var(--fog-rgb), var(--fog-a, .56));
+
   --panel-solid: #ffffff;
   --panel-2: rgba(15, 23, 42, .05);
   --panel-3: rgba(15, 23, 42, .10);
   --input: rgba(255, 255, 255, .72);
-  --topbar: rgba(255, 255, 255, .72);
-  --border: rgba(15, 23, 42, .10);
-  --border-strong: rgba(15, 23, 42, .22);
+  --border: rgba(15, 23, 42, .12);
+  --border-strong: rgba(15, 23, 42, .26);
   --text: #1b2230;
   --text-2: #39455a;
   --muted: #5c6a80;
@@ -78,8 +141,17 @@
   --purple: #7a4fd6; --purple-bg: rgba(122, 79, 214, .12); --purple-border: rgba(122, 79, 214, .38);
   --viewer-bg: #f2f4f9;
   --scrim: rgba(30, 41, 59, .35);
-  --shadow: 0 10px 30px rgba(15, 23, 42, .08), inset 0 1px 0 rgba(255, 255, 255, .7);
-  --shadow-pop: 0 16px 44px rgba(15, 23, 42, .16);
+  --shadow: 0 12px 32px rgba(31, 45, 80, .10), inset 0 1px 0 rgba(255, 255, 255, .6);
+  --shadow-pop: 0 18px 48px rgba(31, 45, 80, .18);
+}
+
+/* 截屏就绪（透明磨砂生效）：雾面转半透明、玻璃换 -live 档、窗口上 CSS 圆角。
+   任何原因未就绪（预览/截屏失败/设置关闭）都停在实底观感——降级链 §7。
+   -live 令牌本身按主题取值，这里无需再分主题。 */
+html.backdrop-ready {
+  --glass-soft: var(--glass-soft-live);
+  --glass: var(--glass-live);
+  --glass-strong: var(--glass-strong-live);
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -87,21 +159,80 @@
    模式页/弹层/折叠面板全部叠显——2026-09-27 UI 重构定位的根因） */
 [hidden] { display: none !important; }
 html, body { height: 100%; }
+/* 透明窗口：body 必须透明（LabPan §2.4），底色画在 #app-shell::before 雾面层 */
 body {
   font: 14px/1.65 "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
-  background: var(--bg); color: var(--text);
+  background: transparent; color: var(--text);
   display: flex; flex-direction: column;
   overflow: hidden; user-select: none;
-  transition: background-color .25s ease;
+  transition: color var(--transition);
 }
-/* 背景渐变团：固定铺底、不参与布局、不挡点击（inset + z-index:-1 + pointer-events:none） */
-body::before {
-  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
-  background:
+
+/* ---------------------------------------------------------------- 窗口壳与磨砂
+   #app-shell = LabPan .window-frame：透明窗口的圆角由 clip-path 裁切（合成层
+   逃逸 border-radius 的根因见 LabPan §4.4，clip-path 对合成层同样生效）。
+   层序：.window-backdrop(0) → 雾面 ::before(1) → 内容(1，树序在后)。 */
+#app-shell {
+  position: relative; flex: 1; min-height: 0;
+  display: flex; flex-direction: column;
+  border-radius: 0;   /* 未就绪时不裁角：实底窗口四角必须是直角 */
+  overflow: hidden; isolation: isolate;
+}
+html.backdrop-ready #app-shell {
+  border-radius: var(--window-radius);
+  -webkit-clip-path: inset(0 round var(--window-radius));
+  clip-path: inset(0 round var(--window-radius));
+  transition: border-radius var(--transition);
+}
+html.maximized #app-shell { border-radius: 0; clip-path: none; }
+
+/* 截屏背景层：磨砂自绘，平移走 GPU 合成（transform，不重排不重截）。
+   图由 backdrop.js 画进 canvas 子元素（四周外扩 720 物理像素的边缘延伸，
+   保证窗口贴屏幕边/拖动后模糊层仍铺满窗口、blur 采样不越界淡出）。 */
+.window-backdrop {
+  position: absolute; left: 0; top: 0; z-index: 0;
+  transform: translate3d(var(--backdrop-x, 0px), var(--backdrop-y, 0px), 0);
+  filter: blur(var(--frost-blur));
+  opacity: 0;
+  will-change: transform, filter;
+  transition: opacity 200ms linear;
+  pointer-events: none;
+}
+.window-backdrop canvas { display: block; }
+html.backdrop-ready .window-backdrop { opacity: 1; }
+/* 深色主题压暗模糊桌面，保证雾面之下”够黑”（LabPan §3.2） */
+[data-theme=”midnight”] .window-backdrop {
+  filter: blur(var(--frost-blur)) brightness(.6) saturate(.9);
+}
+
+/* 雾面层：主题底色 + 渐变团。未就绪 = 实底 --bg（与旧实底窗口观感一致）；
+   就绪后转半透明露出模糊桌面（背景色过渡 320ms 平滑衔接，避免闪变）。 */
+#app-shell::before {
+  content: ""; position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  background-color: var(--bg);
+  background-image:
     radial-gradient(560px 420px at 12% -6%, var(--blob-1), transparent 70%),
     radial-gradient(640px 480px at 92% 6%, var(--blob-3), transparent 70%),
     radial-gradient(760px 560px at 50% 112%, var(--blob-2), transparent 72%);
+  background-repeat: no-repeat;
+  transition: background-color 320ms linear;
 }
+html.backdrop-ready #app-shell::before { background-color: var(--window-fog); }
+
+/* macOS 原生 vibrancy（under-window，index.html 首帧落 mac-vibrancy 类）：
+   主进程开系统磨砂层，渲染层零截屏零调度。雾面直接用半透明 --window-fog
+   （与 backdrop-ready 同档，露出系统磨砂），玻璃换 -live 档；圆角交给系统
+   ——vibrancy 材质铺满整个窗口矩形，若再 CSS 裁 26px 圆角，裁切线外会
+   露出直角材质边，所以 mac 不裁角（默认 0 半径即如此，无需另写规则）。 */
+html.mac-vibrancy {
+  --glass-soft: var(--glass-soft-live);
+  --glass: var(--glass-live);
+  --glass-strong: var(--glass-strong-live);
+}
+html.mac-vibrancy #app-shell::before { background-color: var(--window-fog); }
+/* 内容统一抬到雾面之上（::before 树序在前，同 z 下内容后画）。
+   :where 零特异性：不得压过后文 #app-topbar 的 z-index:30（下拉防遮挡铁律）。 */
+#app-shell > *:where(:not(.window-backdrop):not(#detail-modal)) { position: relative; z-index: 1; }
 
 /* 焦点环：全局一条，键盘可达性兜底 */
 :focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
@@ -117,15 +248,17 @@ body::before {
 /* ---------------------------------------------------------------- 顶栏（兼任标题栏）
    无边框窗口（frame:false）后整条顶栏可拖拽移动、双击最大化；所有按钮与下拉
    划为 no-drag 操作区（声明在下方，两条规则互不打架）。z-index 高于页面内容：
-   缩放下拉与三键永不被页面按钮遮挡。 */
+   缩放下拉与三键永不被页面按钮遮挡。
+   chrome 容器统一走 soft 档玻璃（LabPan §5.2：侧栏/顶栏贴边、无圆角）。 */
 #app-topbar {
   position: relative; z-index: 30; flex: none;
   display: flex; align-items: center; gap: 10px;
   padding: 8px 12px 8px 16px;
-  background: var(--topbar);
-  backdrop-filter: blur(var(--blur)) saturate(1.4);
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.4);
+  background: var(--glass-soft);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
   border-bottom: 1px solid var(--border);
+  box-shadow: var(--glass-inner);
   -webkit-app-region: drag;
 }
 #app-topbar button,
@@ -136,11 +269,11 @@ body::before {
 .brand { font-size: 15.5px; font-weight: 700; letter-spacing: .3px; white-space: nowrap; }
 .brand span { font-size: 11.5px; color: var(--muted); font-weight: 400; margin-left: 6px; }
 
-#mode-nav { display: flex; align-items: center; gap: 2px; }
+#mode-nav { display: flex; align-items: center; gap: 4px; }
 #mode-nav .mode {
   background: none; border: none; color: var(--muted); padding: 7px 14px;
-  font-size: 13.5px; cursor: pointer; border-radius: 999px; font-family: inherit;
-  transition: color .15s ease, background-color .15s ease, box-shadow .15s ease;
+  font-size: 13.5px; cursor: pointer; border-radius: var(--radius-sm); font-family: inherit;
+  transition: color var(--transition), background-color var(--transition), box-shadow var(--transition);
 }
 #mode-nav .mode:hover { color: var(--text); background: var(--panel-2); }
 #mode-nav .mode.active {
@@ -155,18 +288,20 @@ body::before {
 .pop-menu__list {
   position: absolute; right: 0; top: calc(100% + 6px);
   min-width: 128px; max-height: 330px; overflow-y: auto;
-  background: var(--panel-solid);
-  border: 1px solid var(--border-strong);
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
+  border: 1px solid var(--glass-border-strong);
   border-radius: var(--radius-m);
-  box-shadow: var(--shadow-pop);
+  box-shadow: var(--shadow-pop), var(--glass-inner);
   padding: 5px; z-index: 60;                     /* > 顶栏 30：永不被遮挡 */
   display: flex; flex-direction: column; gap: 2px;
 }
 .pop-menu__item {
-  padding: 6px 10px; border-radius: 8px; border: none; background: none;
+  padding: 6px 10px; border-radius: var(--radius-xs); border: none; background: none;
   color: var(--text-2); font-size: 13px; cursor: pointer; text-align: left;
   font-family: inherit;
-  transition: background-color .12s ease, color .12s ease;
+  transition: background-color var(--transition), color var(--transition);
 }
 .pop-menu__item:hover { background: var(--panel-2); color: var(--text); }
 .pop-menu__item.on {
@@ -186,9 +321,9 @@ body::before {
 .winctl { display: flex; align-items: center; gap: 4px; margin-left: 4px; }
 .winctl__btn {
   display: flex; align-items: center; justify-content: center;
-  width: 32px; height: 26px; padding: 0; border: none; border-radius: 8px;
+  width: 32px; height: 26px; padding: 0; border: none; border-radius: var(--radius-xs);
   background: transparent; color: var(--text-2); cursor: pointer;
-  transition: background-color .12s ease, color .12s ease;
+  transition: background-color var(--transition), color var(--transition);
 }
 .winctl__btn:hover { background: var(--panel-3); color: var(--text); }
 .winctl__btn--close:hover {
@@ -200,10 +335,10 @@ body::before {
 .btn {
   background: var(--panel-2); color: var(--text-2);
   border: 1px solid var(--border);
-  padding: 6px 15px; border-radius: 999px; cursor: pointer;
+  padding: 6px 15px; border-radius: var(--radius-m); cursor: pointer;
   font-size: 13px; font-family: inherit;
-  transition: background-color .15s ease, border-color .15s ease,
-              color .15s ease, transform .08s ease;
+  transition: background-color var(--transition), border-color var(--transition),
+              color var(--transition), transform 120ms ease;
 }
 .btn:hover { background: var(--panel-3); color: var(--text); border-color: var(--border-strong); }
 .btn:active { transform: scale(.97); }
@@ -219,9 +354,9 @@ body::before {
 
 select, input[type="number"], input[type="text"], input[type="search"] {
   background: var(--input); color: var(--text);
-  border: 1px solid var(--border); border-radius: 10px;
+  border: 1px solid var(--border); border-radius: var(--radius-m);
   padding: 5px 9px; outline: none; font: inherit; font-size: 13px;
-  transition: border-color .15s ease, background-color .15s ease;
+  transition: border-color var(--transition), background-color var(--transition);
 }
 select:hover, input[type="number"]:hover, input[type="text"]:hover { border-color: var(--acc-border); }
 select:focus, input[type="number"]:focus, input[type="text"]:focus {
@@ -252,10 +387,11 @@ input[type="range"] { accent-color: var(--acc); }
 /* ---------------------------------------------------------------- 进度行 */
 #progress-row {
   flex: none; padding: 8px 16px;
-  background: var(--panel);
-  backdrop-filter: blur(var(--blur)) saturate(1.35);
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.35);
+  background: var(--glass-soft);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
   border-bottom: 1px solid var(--border);
+  box-shadow: var(--glass-inner);
 }
 #progress-bar { height: 6px; background: var(--panel-3); border-radius: 999px; overflow: hidden; }
 #progress-fill {
@@ -274,15 +410,16 @@ input[type="range"] { accent-color: var(--acc); }
 
 #sidebar {
   width: 250px; min-width: 150px; max-width: 520px; flex: none;
-  background: var(--panel);
-  backdrop-filter: blur(var(--blur)) saturate(1.35);
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.35);
+  background: var(--glass-soft);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
   border-right: 1px solid var(--border);
+  box-shadow: var(--glass-inner);
   overflow-y: auto; padding: 10px;
 }
 #side-split {
   flex: none; width: 6px; cursor: col-resize; background: transparent;
-  transition: background .15s;
+  transition: background var(--transition);
 }
 #side-split:hover, #side-split.active { background: var(--acc); }
 .side-title {
@@ -291,10 +428,10 @@ input[type="range"] { accent-color: var(--acc); }
 }
 #file-list { list-style: none; }
 #file-list li {
-  padding: 6px 8px; border-radius: var(--radius-s); font-size: 12.5px;
+  padding: 6px 8px; border-radius: var(--radius-xs); font-size: 12.5px;
   color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-bottom: 2px;
-  transition: background-color .12s ease;
+  transition: background-color var(--transition);
 }
 #file-list li:hover { background: var(--panel-2); }
 #file-list li.flag { color: var(--warn); }
@@ -306,20 +443,20 @@ input[type="range"] { accent-color: var(--acc); }
 #empty-state h2 { color: var(--text); margin-bottom: 12px; }
 #empty-state ul { text-align: left; margin-top: 16px; display: grid; gap: 8px; font-size: 13px; }
 
-/* 页内子页签（图片间相似 / 图内重复 / 取证）：药丸选中态 */
+/* 页内子页签（图片间相似 / 图内重复 / 取证） */
 #tabs {
   display: flex; gap: 4px; padding: 10px 14px 0;
   border-bottom: 1px solid var(--border);
   align-items: center; overflow-x: auto; overflow-y: hidden;
-  background: var(--panel);
-  backdrop-filter: blur(var(--blur)) saturate(1.35);
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.35);
+  background: var(--glass-soft);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
 }
 .tab {
   background: none; border: none; color: var(--muted); padding: 6px 14px;
-  font-size: 13px; cursor: pointer; border-radius: 999px 999px 0 0;
+  font-size: 13px; cursor: pointer; border-radius: var(--radius-sm) var(--radius-sm) 0 0;
   border-bottom: 2px solid transparent; font-family: inherit;
-  transition: color .15s ease, background-color .15s ease;
+  transition: color var(--transition), background-color var(--transition);
 }
 .tab:hover { color: var(--text); }
 .tab.active { color: var(--text); border-bottom-color: var(--acc); font-weight: 600; }
@@ -329,21 +466,28 @@ input[type="range"] { accent-color: var(--acc); }
 #tab-pages { flex: 1 1 auto; display: flex; min-height: 0; }
 .page { flex: 1; min-height: 0; overflow: auto; padding: 16px; }
 
-/* ---------------------------------------------------------------- 面板与卡片 */
+/* ---------------------------------------------------------------- 面板与卡片
+   浮起卡片走 --glass + --card-filter（模糊半径收敛，§5.3 性能纪律）；
+   亮描边 + 顶部内高光 + 软阴影 = 液态玻璃边缘（LabPan §5.1）。 */
 .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
 .card {
-  background: var(--panel);
-  backdrop-filter: blur(14px) saturate(1.3);
-  -webkit-backdrop-filter: blur(14px) saturate(1.3);
-  border: 1px solid var(--border); border-radius: var(--radius-l);
-  padding: 12px; cursor: pointer; box-shadow: var(--shadow);
-  transition: border-color .15s ease, transform .12s ease;
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--card-filter);
+  backdrop-filter: var(--card-filter);
+  border: 1px solid var(--glass-border); border-radius: var(--radius-l);
+  padding: 12px; cursor: pointer;
+  box-shadow: var(--glass-shadow), var(--glass-inner);
+  transition: border-color var(--transition), transform var(--transition), box-shadow var(--transition);
 }
-.card:hover { border-color: var(--acc-border); transform: translateY(-1px); }
+.card:hover {
+  border-color: var(--acc-border);
+  transform: translateY(-2px);
+  box-shadow: var(--glass-shadow-hover), var(--glass-inner);
+}
 .card .thumbs { display: flex; gap: 6px; }
 .card .thumbs img {
   width: 50%; height: 130px; object-fit: contain;
-  background: var(--viewer-bg); border-radius: var(--radius-s);
+  background: var(--viewer-bg); border-radius: var(--radius-xs);
 }
 .card .title { font-size: 13px; margin: 8px 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card .meta { font-size: 12px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
@@ -374,21 +518,34 @@ input[type="range"] { accent-color: var(--acc); }
 /* 取证列表 */
 .forensic-list { display: grid; gap: 12px; }
 .f-item {
-  background: var(--panel); border: 1px solid var(--border);
-  border-radius: var(--radius-l); padding: 12px; box-shadow: var(--shadow);
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--card-filter);
+  backdrop-filter: var(--card-filter);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-l); padding: 12px;
+  box-shadow: var(--glass-shadow), var(--glass-inner);
 }
 .f-item .head { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
-.f-item img.thumb { width: 76px; height: 56px; object-fit: cover; border-radius: var(--radius-s); cursor: pointer; }
+.f-item img.thumb { width: 76px; height: 56px; object-fit: cover; border-radius: var(--radius-xs); cursor: pointer; }
 .flag-line {
   display: flex; gap: 8px; align-items: baseline; padding: 5px 0;
   border-top: 1px dashed var(--border); font-size: 13px; flex-wrap: wrap;
 }
 .flag-line:first-of-type { border-top: none; }
 .flag-detail { color: var(--muted); font-size: 12.5px; }
+.verdict-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.id-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.id-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 2px 8px; border-radius: 999px; font-size: 11.5px;
+  background: var(--acc-soft); color: var(--fg); border: 1px solid var(--acc-border);
+  font-family: Consolas, "Cascadia Mono", monospace; word-break: break-all;
+}
+.id-chip b { color: var(--muted); font-weight: 500; }
 .evidence-row { display: flex; gap: 8px; margin-top: 8px; }
 .evidence-row img {
   width: 130px; height: 90px; object-fit: cover;
-  border-radius: var(--radius-s); border: 1px solid var(--border); cursor: pointer;
+  border-radius: var(--radius-xs); border: 1px solid var(--border); cursor: pointer;
 }
 .evidence-row .cap { font-size: 11px; color: var(--muted); text-align: center; }
 
@@ -397,10 +554,11 @@ input[type="range"] { accent-color: var(--acc); }
 /* ---------------------------------------------------------------- 单批顶栏：两段式 + 高级参数折叠 */
 #topbar {
   flex: none;
-  background: var(--panel);
-  backdrop-filter: blur(var(--blur)) saturate(1.35);
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.35);
+  background: var(--glass-soft);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
   border-bottom: 1px solid var(--border);
+  box-shadow: var(--glass-inner);
 }
 .tb-row { display: flex; align-items: center; gap: 12px; padding: 9px 16px; flex-wrap: wrap; }
 .tb-adv {
@@ -416,18 +574,23 @@ input[type="range"] { accent-color: var(--acc); }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
-/* ---------------------------------------------------------------- 全局详情弹层（两模式共用查看器） */
+/* ---------------------------------------------------------------- 全局详情弹层（两模式共用查看器）
+   弹层 = strong 档玻璃（LabPan §5.2：弹窗/Toast 用 --glass-bg-strong）。 */
 #detail-modal {
   position: fixed; inset: 0; z-index: 100;
   background: var(--scrim);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   display: flex; padding: 26px 34px;
 }
 #detail-modal .dm-inner {
   flex: 1; display: flex; flex-direction: column; min-height: 0;
-  background: var(--panel-solid); border: 1px solid var(--border-strong);
-  border-radius: var(--radius-xl); box-shadow: var(--shadow-pop);
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
+  border: 1px solid var(--glass-border-strong);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-pop), var(--glass-inner);
   padding: 12px 16px;
 }
 #detail-modal .detail-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; flex: none; }
@@ -440,10 +603,11 @@ input[type="range"] { accent-color: var(--acc); }
 .lib-layout { flex: 1; display: flex; min-height: 0; }
 #lib-sidebar {
   width: 290px; min-width: 220px; flex: none;
-  background: var(--panel);
-  backdrop-filter: blur(var(--blur)) saturate(1.35);
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.35);
+  background: var(--glass-soft);
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
   border-right: 1px solid var(--border);
+  box-shadow: var(--glass-inner);
   overflow-y: auto; padding: 12px;
 }
 .lib-dir-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
@@ -454,10 +618,11 @@ input[type="range"] { accent-color: var(--acc); }
 }
 .lib-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 #source-list { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+/* 侧栏内的嵌套卡片不加 backdrop-filter（§5.3：只在顶层容器），用平实底色分层 */
 .source-card {
   background: var(--panel-2); border: 1px solid var(--border);
   border-radius: var(--radius-m); padding: 10px 12px; cursor: pointer;
-  transition: border-color .15s ease, background-color .15s ease;
+  transition: border-color var(--transition), background-color var(--transition);
 }
 .source-card:hover { border-color: var(--acc-border); }
 .source-card.selected { background: var(--acc-soft); border-color: var(--acc-border); }
@@ -467,28 +632,30 @@ input[type="range"] { accent-color: var(--acc); }
 #lib-content { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #lib-tabs {
   display: flex; gap: 4px; padding: 10px 14px 0;
-  border-bottom: 1px solid var(--border); background: var(--panel); flex: none;
-  backdrop-filter: blur(var(--blur)) saturate(1.35);
-  -webkit-backdrop-filter: blur(var(--blur)) saturate(1.35);
+  border-bottom: 1px solid var(--border); background: var(--glass-soft); flex: none;
+  -webkit-backdrop-filter: var(--glass-filter);
+  backdrop-filter: var(--glass-filter);
 }
 .lib-tab {
   background: none; border: none; color: var(--muted); padding: 6px 14px;
-  font-size: 13px; cursor: pointer; border-radius: 999px 999px 0 0;
+  font-size: 13px; cursor: pointer; border-radius: var(--radius-sm) var(--radius-sm) 0 0;
   border-bottom: 2px solid transparent; font-family: inherit;
-  transition: color .15s ease;
+  transition: color var(--transition);
 }
 .lib-tab:hover { color: var(--text); }
 .lib-tab.active { color: var(--text); border-bottom-color: var(--acc); font-weight: 600; }
 .lib-pane { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
 .q-row {
   display: flex; align-items: center; gap: 12px; padding: 10px 16px;
-  border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: wrap;
+  border-bottom: 1px solid var(--border); background: var(--glass); flex-wrap: wrap;
+  -webkit-backdrop-filter: var(--card-filter);
+  backdrop-filter: var(--card-filter);
 }
 .q-row + p { padding: 6px 16px 0; }
 .q-preview { display: flex; align-items: center; gap: 8px; }
 .q-preview img {
   height: 44px; max-width: 88px; object-fit: contain;
-  background: var(--viewer-bg); border-radius: var(--radius-s); border: 1px solid var(--border);
+  background: var(--viewer-bg); border-radius: var(--radius-xs); border: 1px solid var(--border);
 }
 .q-name { font-size: 12.5px; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #db-results { padding: 12px 16px; }
@@ -498,21 +665,25 @@ input[type="range"] { accent-color: var(--acc); }
 .img-cell {
   background: var(--panel-2); border: 1px solid var(--border);
   border-radius: var(--radius-m); padding: 8px; cursor: pointer;
-  transition: border-color .15s ease;
+  transition: border-color var(--transition);
 }
 .img-cell:hover { border-color: var(--acc-border); }
 .img-cell img {
   width: 100%; height: 110px; object-fit: contain;
-  background: var(--viewer-bg); border-radius: var(--radius-s);
+  background: var(--viewer-bg); border-radius: var(--radius-xs);
 }
 .img-cell .ic-name { font-size: 12px; margin-top: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .img-cell .ic-meta { font-size: 11px; color: var(--muted); }
 
 /* 库工具条（旧类保留） */
 .db-ctl {
-  background: var(--panel); border: 1px solid var(--border);
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--card-filter);
+  backdrop-filter: var(--card-filter);
+  border: 1px solid var(--glass-border);
   border-radius: var(--radius-l); padding: 14px; display: grid; gap: 10px;
-  margin-bottom: 16px; box-shadow: var(--shadow);
+  margin-bottom: 16px;
+  box-shadow: var(--glass-shadow), var(--glass-inner);
 }
 .db-path-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .db-path-row code {
@@ -522,6 +693,12 @@ input[type="range"] { accent-color: var(--acc); }
 }
 .db-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 h3.sec { margin-bottom: 10px; font-size: 15px; }
+/* 分节标题的计数徽标（取证三节） */
+h3.sec .n {
+  background: var(--acc-soft); color: var(--acc);
+  border-radius: 999px; padding: 0 8px; font-size: 11px; margin-left: 6px;
+  vertical-align: 1px;
+}
 
 /* ---------------------------------------------------------------- 设置页 */
 .settings-wrap { max-width: 860px; margin: 0 auto; padding: 24px 20px; overflow-y: auto; width: 100%; }
@@ -533,6 +710,15 @@ h3.sec { margin-bottom: 10px; font-size: 15px; }
   border: 1px solid var(--border); border-radius: var(--radius-m); padding: 12px;
   font: 12.5px/1.6 Consolas, "Cascadia Mono", monospace;
   resize: vertical; outline: none; user-select: text;
-  transition: border-color .15s ease;
+  transition: border-color var(--transition);
 }
 #config-editor:focus { border-color: var(--acc); }
+
+/* ---------------------------------------------------------------- 降级链（LabPan §7）
+   不支持 backdrop-filter 的环境：玻璃容器改半透明实底 + 阴影。 */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  #app-topbar, #progress-row, #sidebar, #tabs, #topbar, #lib-sidebar, #lib-tabs,
+  .card, .f-item, .db-ctl, .q-row, .pop-menu__list, #detail-modal .dm-inner {
+    background: var(--panel-solid);
+  }
+}

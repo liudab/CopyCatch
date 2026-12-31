@@ -1,0 +1,11 @@
+{
+  "identifier": "default",
+  "description": "主窗口：核心（事件/窗口/路径）+ 对话框插件；应用自定义命令默认放行",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default",
+    "dialog:default"
+  ]
+}

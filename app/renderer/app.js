@@ -23,6 +23,8 @@ if (!window.api) {
     getZoom: async () => null,
     setZoom: async () => null,
     getZoomPresets: () => [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4],
+    getAppearance: async () => ({ transparency: false }),
+    setTransparency: async () => false,
   };
 }
 
@@ -62,19 +64,71 @@ function shortName(p, n = 46) {
   return s.length > n ? s.slice(0, n - 6) + '…' + s.slice(-4) : s;
 }
 
+const SOURCE_LABEL = {
+  trainedAlgorithmicMedia: 'AI 生成', compositeWithTrainedAlgorithmicMedia: '含 AI 生成成分',
+  trainedAlgorithmicData: 'AI 训练数据', compositeSynthetic: '合成/虚拟媒体',
+  digitalCapture: '真实拍摄', computationalCapture: '计算摄影', digitalCreation: '软件创作',
+  humanEdits: '人工编辑', algorithmicallyEnhanced: '算法增强', composite: '合成图',
+  dataDrivenMedia: '数据驱动媒体', algorithmicMedia: '算法媒体', screenCapture: '屏幕截图',
+  virtualRecording: '虚拟录制',
+};
+// [显示名, 徽标色, 分组, 稳健性]  稳健性：meta = 元数据类（裁剪重存会丢）；pixel = 像素类
+const VERDICT_LABEL = {
+  confirmed: ['已确认 AI 生成', 'red'],
+  declared: ['自带 AI 标识', 'pur'],
+  likely: ['可疑：可能 AI 生成', 'org'],
+  suspect: ['疑似 AI 生成', 'org'],
+};
+
 function classifyFlag(f) {
   const map = {
-    ai_generated_tag: ['AI 生成标记', 'red', 'AI'],
-    ai_freq_suspect: ['AI 生成嫌疑', 'pur', 'AI'],
-    ai_model: ['AI 模型判定', 'red', 'AI'],
-    ps_edit_tag: ['PS 编辑痕迹', 'red', 'PS'],
-    ela_anomaly: ['编辑/拼接痕迹', 'org', 'PS'],
-    noise_inconsistency: ['拼接/平滑痕迹', 'org', 'PS'],
-    jpeg_recompress: ['重压缩异常', 'org', 'PS'],
-    c2pa_manifest: ['C2PA 内容凭证', 'blu', 'META'],
-    metadata_stripped: ['元数据缺失', 'blu', 'META'],
+    ai_generated_tag: ['AI 生成标记', 'red', 'AI', 'meta'],
+    ai_freq_suspect: ['AI 生成嫌疑', 'pur', 'AI', null],
+    ai_model: ['AI 模型判定', 'red', 'AI', 'pixel'],
+    ps_edit_tag: ['PS 编辑痕迹', 'red', 'PS', 'meta'],
+    ela_anomaly: ['编辑/拼接痕迹', 'org', 'PS', null],
+    noise_inconsistency: ['拼接/平滑痕迹', 'org', 'PS', null],
+    jpeg_recompress: ['重压缩异常', 'org', 'PS', null],
+    c2pa_valid: ['C2PA 可信凭证', 'red', 'ID', 'meta'],
+    c2pa_camera: ['C2PA 真实拍摄', 'grn', 'ID', 'meta'],
+    c2pa_tampered: ['C2PA 凭证失效', 'red', 'ID', 'meta'],
+    c2pa_manifest: ['C2PA 内容凭证', 'blu', 'ID', 'meta'],
+    aigc_label: ['国标 AIGC 标识', 'red', 'ID', 'meta'],
+    sdxl_watermark: ['SDXL 隐形水印', 'red', 'ID', 'pixel'],
+    gen_params: ['出图参数块', 'pur', 'ID', 'meta'],
+    metadata_stripped: ['元数据缺失', 'blu', 'META', null],
   };
-  return map[f.type] || [f.type, 'org', 'PS'];
+  return map[f.type] || [f.type, 'org', 'PS', null];
+}
+
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/* 标识类 flag 的结构化字段 → ID 芯片（生成器 / 签发方 / 实例 ID / ProduceID …） */
+function idChips(fl) {
+  const chips = [];
+  const add = (label, v) => {
+    if (v !== undefined && v !== null && v !== '' && v !== false) chips.push([label, String(v)]);
+  };
+  if (fl.generator) add('生成器', fl.generator);
+  if (fl.issuer || fl.signer) add('签发方', fl.issuer || fl.signer);
+  if (fl.instance_id) add('实例 ID', fl.instance_id);
+  if (Array.isArray(fl.source_types) && fl.source_types.length) {
+    add('数字来源', fl.source_types.map((t) => SOURCE_LABEL[t] || t).join('、'));
+  }
+  if (fl.producer) add('制作方', fl.producer);
+  if (fl.produce_id) add('ProduceID', fl.produce_id);
+  if (fl.content_propagator) add('传播方', fl.content_propagator);
+  if (fl.propagate_id) add('PropagateID', fl.propagate_id);
+  if (fl.nbits) add('载荷', `${fl.nbits} 位 · 误码 ${fl.ber} · ${fl.mode === 'deep' ? '裁剪后恢复' : '原图网格'}`);
+  if (fl.params && typeof fl.params === 'object') {
+    for (const [k, v] of Object.entries(fl.params)) if (k !== 'prompt') add(k, v);
+  }
+  return chips.map(([l, v]) => (
+    `<span class="id-chip"><b>${escHtml(l)}</b>${escHtml(v.length > 72 ? v.slice(0, 71) + '…' : v)}</span>`
+  )).join('');
 }
 
 /* ---------------------------------------------------------------- 顶栏与流程 */
@@ -103,6 +157,7 @@ async function run() {
   if ($('#opt-intra').checked) modes.push('intra');
   if ($('#opt-simil').checked) modes.push('simil');
   if ($('#opt-forensic').checked) modes.push('forensic');
+  if ($('#opt-excel') && $('#opt-excel').checked) modes.push('excel');
   if (!modes.length) { alert('至少选择一种检测'); return; }
   const input = Array.isArray(state.source) ? null : state.source;
   if (!input) { alert('多文件选择暂用目录模式：请选择这些文件所在目录'); return; }
@@ -117,6 +172,15 @@ async function run() {
     input, modes, device: $('#opt-device').value,
     nccThr: parseFloat($('#opt-ncc').value) || 0.8,
     minInliers: parseInt($('#opt-minin').value, 10) || 16,
+    // 设置页选定的阈值配置文件（主进程存在性校验后转成 --config；
+    // 不传就等于只用内置默认，设置页的 TOML 不会生效）
+    config: (typeof cfgState !== 'undefined' && cfgState.path) || '',
+    // 数据核查运行时覆盖（设置页输入框；空/0 = 不覆盖，交由配置文件或内置默认）
+    excelMinRelation: parseInt($("#def-xl-rel")?.value, 10) || 0,
+    excelMinStats: parseInt($("#def-xl-stats")?.value, 10) || 0,
+    excelMinDrift: parseInt($("#def-xl-drift")?.value, 10) || 0,
+    excelMaxFindings: parseInt($("#def-xl-max")?.value, 10) || 0,
+    excelCsv: !!$("#def-xl-csv")?.checked,
   });
   state.running = false;
   $('#btn-run').disabled = false;
@@ -171,7 +235,15 @@ function renderAll() {
   renderSimilar();
   renderIntra();
   renderForensic();
-  showTab('similar');
+  renderExcel();
+  const ec = R.excel_checks;
+  const hasXl = !!(ec && (ec.files || []).length);
+  const xlSm = (ec && ec.summary) || {};
+  const nXl = hasXl ? ((xlSm['强证据'] || 0) + (xlSm['中置信'] || 0)) : 0;
+  const bXl = $('#badge-excel');
+  if (bXl) bXl.innerHTML = nXl ? `<span class="n">${nXl}</span>` : '';
+  // 纯表格输入（没有任何图片检出）时直接落在数据核查页
+  showTab(hasXl && !nSim && !nIntra && !nFor ? 'excel' : 'similar');
 }
 
 function renderSidebar() {
@@ -204,8 +276,26 @@ function renderSidebar() {
     li.textContent = `${isFlag ? '' : '○ '}${shortName(src, 24)} · ${imgs.length}图`;
     ul.appendChild(li);
   }
+  // 数据核查的表格：xlsx 没有内嵌图时不会进 assets，侧边栏原本看不到它们
+  const xlFiles = ((state.results.excel_checks || {}).files) || [];
+  for (const f of xlFiles) {
+    const li = document.createElement('li');
+    const items = f.findings || [];
+    const nRev = items.filter((x) => x.level === '强证据' || x.level === '中置信').length;
+    const bad = !!f.error;
+    li.className = (nRev || bad) ? 'flag' : '';
+    li.title = f.error ? `${f.file}（读取失败：${f.error}）`
+      : f.skipped ? `${f.file}（跳过：${f.skipped}）`
+      : `${f.file}（数据核查 ${items.length} 条，其中 ${nRev} 条需复核）`;
+    li.textContent = `${(nRev || bad) ? '' : '○ '}${shortName(f.file, 24)} · ` +
+      (bad ? '读取失败' : f.skipped ? '跳过' : `表格 ${nRev ? nRev + '需复核' : items.length + '条'}`);
+    li.style.cursor = 'pointer';
+    li.onclick = () => showTab('excel');
+    ul.appendChild(li);
+  }
   $('#side-count').textContent =
-    `(${bySrc.size} 个 / ${(state.results.assets || []).length} 图)`;
+    `(${bySrc.size} 个 / ${(state.results.assets || []).length} 图` +
+    (xlFiles.length ? ` / ${xlFiles.length} 表` : '') + ')';
 }
 
 /* ---------------------------------------------------------------- Tab: 相似 */
@@ -310,40 +400,117 @@ function renderForensic() {
     box.innerHTML = '<div class="muted">取证分析无异常标记。</div>';
     return;
   }
-  const cat = { PS: [], AI: [], META: [] };
+  const cat = { ID: [], AI: [], PS: [], META: [] };
   for (const f of items) {
     for (const fl of f.flags) cat[classifyFlag(fl)[2]].push([f, fl]);
   }
-  const sec = (title, list, cls) => list.length ? `
+  // 每图结论汇总：已确认 / 自带标识 / 可疑 / 疑似
+  const vc = { confirmed: 0, declared: 0, likely: 0, suspect: 0 };
+  for (const f of state.results.flags || []) {
+    if (f.ai_verdict && vc[f.ai_verdict.level] !== undefined) vc[f.ai_verdict.level]++;
+  }
+  const summary = Object.keys(vc).filter((k) => vc[k])
+    .map((k) => `<span class="badge ${VERDICT_LABEL[k][1]}">${VERDICT_LABEL[k][0]} ${vc[k]}</span>`).join('');
+  const sec = (title, list) => list.length ? `
     <h3 class="sec">${title} <span class="n">${list.length}</span></h3>
-    <div class="forensic-list">${list.map(([f, fl], i) => {
-      const [name, badge] = classifyFlag(fl);
+    <div class="forensic-list">${list.map(([f, fl]) => {
+      const [name, badge, _grp, robust] = classifyFlag(fl);
       const r = state.assets.get(f.asset_id) || {};
+      const v = f.ai_verdict && VERDICT_LABEL[f.ai_verdict.level];
+      const chips = idChips(fl);
       return `
       <div class="f-item">
         <div class="head">
           <img class="thumb" src="${api.mediaUrl(r.path)}" data-open="${r.path}">
           <div>
-            <div>${shortName(r.name, 40)}</div>
-            <div class="muted" style="font-size:12px">${r.src_kind} · ${shortName(r.src_file, 34)}</div>
+            <div>${escHtml(shortName(r.name, 40))}</div>
+            <div class="muted" style="font-size:12px">${escHtml(r.src_kind)} · ${escHtml(shortName(r.src_file, 34))}</div>
           </div>
           <span class="badge ${badge}">${name}</span>
           <span class="badge grn">置信 ${(fl.confidence * 100).toFixed(0)}%</span>
+          ${v ? `<span class="badge ${v[1]}">${v[0]}</span>` : ''}
+          ${robust === 'meta' ? '<span class="badge gray" title="元数据类标识：裁剪/重存/转格式后会丢失，丢失≠不是 AI 生成">元数据类·重存可能丢失</span>' : ''}
+          ${robust === 'pixel' ? '<span class="badge gray" title="像素类证据：抗裁剪重存">像素类·抗裁剪</span>' : ''}
         </div>
-        <div class="flag-detail">${fl.detail}</div>
+        <div class="flag-detail">${escHtml(fl.detail)}</div>
+        ${chips ? `<div class="id-row">${chips}</div>` : ''}
         ${fl.evidence ? `<div class="evidence-row">
           <div><img src="${api.mediaUrl(fl.evidence)}" data-open="${fl.evidence}"><div class="cap">证据图</div></div>
         </div>` : ''}
       </div>`;
     }).join('')}</div>` : '';
 
-  box.innerHTML =
-    sec('🤖 AI 生成 / 修改嫌疑', cat.AI, 'pur') +
-    sec('🖌 PS / 编辑拼接痕迹', cat.PS, 'org') +
-    sec('🏷 元数据与内容凭证', cat.META, 'blu');
+  box.innerHTML = (summary ? `<div class="verdict-row">${summary}</div>` : '') +
+    sec('🪪 生成标识 / 水印 ID', cat.ID) +
+    sec('🤖 AI 生成 / 修改嫌疑', cat.AI) +
+    sec('🖌 PS / 编辑拼接痕迹', cat.PS) +
+    sec('🏷 元数据', cat.META);
   box.querySelectorAll('[data-open]').forEach((el) => {
     el.onclick = () => api.openPath(el.dataset.open);
   });
+}
+
+
+/* ---------------------------------------------------------------- 数据核查（Excel） */
+
+const XL_LEVEL = { '强证据': 'red', '中置信': 'org', '弱线索': 'blu', 'info': 'gray' };
+const XL_TYPE = {
+  rand_formula: '随机函数', formula_overview: '公式套用概览', offset_formula: '偏移公式',
+  formula_cache_mismatch: '公式与缓存值不符', formula_chain_break: '公式链断点',
+  total_mismatch: '合计与明细不符', formula_no_cache: '公式无缓存值',
+  col_offset: '列常量偏移', col_duplicate: '完全重复列',
+  row_offset: '整行平移', row_duplicate: '完全重复行',
+  arith_drift: '等差漂移', near_arith: '近等差', suffix_match: '相邻同后缀',
+  suffix_step_shift: '同后缀+整步漂移', col_frac_match: '跨列小数尾数一致',
+  digit_preference: '末位数字集中', rng_fingerprint: '随机数弱指纹',
+  precision_inconsistent: '列内精度不一致', precision_group_mismatch: '组间精度不一致',
+  precision_unrounded: '计算值未舍入', precision_implausible: '精度超出常识',
+  seq_reuse: '重复序列/同种子复用', workbook_meta: '工作簿元数据',
+};
+
+function renderExcel() {
+  const box = $('#page-excel');
+  if (!box) return;
+  const ec = state.results && state.results.excel_checks;
+  if (!ec || !(ec.files || []).length) {
+    box.innerHTML = '<div class="muted">本次未做数据核查（未勾选“数据核查”，或输入里没有 xlsx / xlsm 表格）。</div>';
+    return;
+  }
+  const sm = ec.summary || {};
+  const summary = ['强证据', '中置信', '弱线索', 'info'].filter((k) => sm[k])
+    .map((k) => `<span class="badge ${XL_LEVEL[k]}">${k} ${sm[k]}</span>`).join('');
+  const files = ec.files.map((f) => {
+    if (f.error) {
+      return `<div class="f-item"><div class="head"><b>${escHtml(shortName(f.file, 46))}</b>
+        <span class="badge red">读取失败</span></div>
+        <div class="flag-detail">${escHtml(f.error)}</div></div>`;
+    }
+    if (f.skipped) {
+      return `<div class="f-item"><div class="head"><b>${escHtml(shortName(f.file, 46))}</b>
+        <span class="badge gray">跳过</span></div>
+        <div class="flag-detail">${escHtml(f.skipped)}</div></div>`;
+    }
+    const items = (f.findings || []).map((it) => `
+      <div class="flag-line">
+        <span class="badge ${XL_LEVEL[it.level] || 'gray'}">${escHtml(it.level)}</span>
+        <span class="badge gray">${escHtml(XL_TYPE[it.type] || it.type)}</span>
+        ${it.cells ? `<span class="id-chip"><b>范围</b> ${escHtml(it.cells)}</span>` : ''}
+        <div class="flag-detail" style="width:100%">${escHtml(it.detail)}</div>
+      </div>`).join('');
+    return `<div class="f-item">
+      <div class="head"><b>${escHtml(shortName(f.file, 46))}</b>
+        <span class="muted" style="font-size:12px">${escHtml(f.format || '')} ·
+          ${(f.sheets || []).length} 个工作表 · ${(f.findings || []).length} 条</span>
+      </div>
+      ${items || '<div class="muted">未发现痕迹。</div>'}
+    </div>`;
+  }).join('');
+  box.innerHTML = (summary ? `<div class="verdict-row">${summary}</div>` : '') +
+    '<div class="muted" style="margin-bottom:10px;font-size:12.5px">口径：只查“偏移参数”' +
+    '（一组数据在另一组基础上整体加/减固定常数，或沿行/列按固定步长漂移）与随机数、' +
+    '末位数字、精度痕迹；不检测数据之间的计算关系。结论是痕迹，不是造假判定，' +
+    '强证据同样需要人工复核。</div>' +
+    `<div class="forensic-list">${files}</div>`;
 }
 
 /* ---------------------------------------------------------------- 详情可视化 */
@@ -352,7 +519,7 @@ function showTab(name) {
   for (const t of document.querySelectorAll('.tab')) {
     t.classList.toggle('active', t.dataset.tab === name);
   }
-  for (const p of ['similar', 'intra', 'forensic']) {
+  for (const p of ['similar', 'intra', 'forensic', 'excel']) {
     $(`#page-${p}`).hidden = p !== name;
   }
 }
@@ -591,10 +758,15 @@ async function showIntraDetail(entry) {
   document.querySelectorAll("#detail-modal .cluster-chips").forEach((el) => el.remove());
   const chipBox = document.createElement("div");
   chipBox.className = "viewer-tools cluster-chips";
-  chipBox.innerHTML = ms.map((p, i) => `
+  chipBox.innerHTML = ms.map((p, i) => {
+    // 同迁移簇合并（区域物理重叠且迁移方向/距离一致）：标出由几簇并成
+    const nMerge = (p.merged_from || []).length;
+    return `
     <button class="btn small cluster-chip" data-ci="${i}"
-      style="border-color:hsl(${(i * 47 + 13) % 360} 88% 60%);">
-      ● 簇${p.cluster} 内点${p.geometry.inliers} NCC${p.similarity.ncc}</button>`).join("");
+      style="border-color:hsl(${(i * 47 + 13) % 360} 88% 60%);"
+      title="${nMerge ? `由簇 ${[p.cluster, ...p.merged_from.map((x) => x.cluster)].join("、")} 合并（区域重叠且迁移一致）` : ""}">
+      ● 簇${p.cluster}${nMerge ? ` 合并×${nMerge + 1}` : ""} 内点${p.geometry.inliers} NCC${p.similarity.ncc}</button>`;
+  }).join("");
   const tools = $("#detail-modal .viewer-tools");
   tools.parentNode.insertBefore(chipBox, tools.nextSibling);
 
@@ -654,7 +826,11 @@ async function libOp(op, extra = {}) {
   $("#btn-stop").hidden = false;
   $("#progress-row").hidden = false;
   setProgress(0, "执行库操作…");
-  const res = await api.runDbOp({ op, dbDir: dbState.dir, ...extra });
+  const res = await api.runDbOp({
+    op, dbDir: dbState.dir,
+    config: (typeof cfgState !== 'undefined' && cfgState.path) || '',
+    ...extra,
+  });
   state.running = false;
   $("#btn-run").disabled = false;
   $("#btn-stop").hidden = true;
@@ -961,6 +1137,12 @@ function applyDefaults() {
   $("#def-ncc").value = d.ncc ?? 0.8;
   $("#def-minin").value = d.minInliers ?? 16;
   $("#def-topk").value = d.topK ?? 8;
+  // 数据核查默认值（设置页控件可能不存在于旧版 index.html → 全部可选链）
+  if ($("#def-xl-rel")) $("#def-xl-rel").value = d.xlMinRelation ?? 5;
+  if ($("#def-xl-stats")) $("#def-xl-stats").value = d.xlMinStats ?? 20;
+  if ($("#def-xl-drift")) $("#def-xl-drift").value = d.xlMinDrift ?? 4;
+  if ($("#def-xl-max")) $("#def-xl-max").value = d.xlMaxFindings ?? 20;
+  if ($("#def-xl-csv")) $("#def-xl-csv").checked = !!d.xlCsv;
   $("#opt-ncc").value = d.ncc ?? 0.8;
   $("#opt-minin").value = d.minInliers ?? 16;
   $("#lib-ncc").value = d.ncc ?? 0.8;
@@ -978,6 +1160,25 @@ $("#btn-def-save").onclick = () => {
   applyDefaults();
   $("#def-status").textContent = "已保存 ✓（已应用到各界面输入框）";
   setTimeout(() => { $("#def-status").textContent = ""; }, 2500);
+};
+
+// 数据核查默认值：与图片阈值同一套持久化（localStorage cc_defaults），
+// 运行时经主进程转成 --excel-* 覆盖引擎（优先级：界面 > 配置文件 > 内置默认）。
+const XL_DEF_KEYS = ["xlMinRelation", "xlMinStats", "xlMinDrift", "xlMaxFindings", "xlCsv"];
+$("#btn-xl-save").onclick = () => {
+  let cur = {};
+  try { cur = JSON.parse(localStorage.getItem("cc_defaults") || "{}"); } catch { /* 忽略 */ }
+  localStorage.setItem("cc_defaults", JSON.stringify({
+    ...cur,
+    xlMinRelation: parseInt($("#def-xl-rel")?.value, 10) || 5,
+    xlMinStats: parseInt($("#def-xl-stats")?.value, 10) || 20,
+    xlMinDrift: parseInt($("#def-xl-drift")?.value, 10) || 4,
+    xlMaxFindings: parseInt($("#def-xl-max")?.value, 10) || 20,
+    xlCsv: !!$("#def-xl-csv")?.checked,
+  }));
+  applyDefaults();
+  $("#xl-status").textContent = "已保存 ✓（下次检测生效）";
+  setTimeout(() => { $("#xl-status").textContent = ""; }, 2500);
 };
 
 async function loadConfigToEditor() {
@@ -1025,6 +1226,45 @@ $("#btn-config-save").onclick = async () => {
 
 applyDefaults();
 loadConfigToEditor();
+
+/* 透明磨砂开关：只在设置页持久化偏好（主进程 settings.json），
+   窗口透明性在创建时决定 → 重启生效。预览模式无桥时静默跳过。 */
+(async () => {
+  if (typeof api.getAppearance !== 'function') return;
+  try {
+    const a = await api.getAppearance();
+    const box = $('#opt-transparency');
+    box.checked = !!a.transparency;
+    box.onchange = () => api.setTransparency(box.checked);
+  } catch { /* 预览模式：保持默认勾选，无操作 */ }
+})();
+
+/* 外观滑杆（透明度 / 磨砂程度，LabPan §6）：纯 CSS 变量实时生效，无需重截屏
+   （canvas 图层不变，只改 filter 半径与雾面 alpha）；localStorage 记忆。
+   磨砂 pct→--frost-blur 0~42px；透明度 pct→雾面 alpha 在主题 [min,max] 间插值。 */
+function applyAppearanceVars() {
+  const read = (key, dflt) => {
+    const n = parseInt(localStorage.getItem(key) || '', 10);
+    return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : dflt;
+  };
+  const frost = read('cc_frost', 66);
+  const alpha = read('cc_alpha', 60);
+  const cs = getComputedStyle(document.documentElement);
+  const mn = parseFloat(cs.getPropertyValue('--fog-a-min')) || 0.22;
+  const mx = parseFloat(cs.getPropertyValue('--fog-a-max')) || 0.9;
+  const s = document.documentElement.style;
+  s.setProperty('--frost-blur', (frost / 100 * 42).toFixed(1) + 'px');
+  s.setProperty('--fog-a', (mn + (mx - mn) * alpha / 100).toFixed(3));
+  return { frost, alpha };
+}
+(() => {
+  const v = applyAppearanceVars();
+  const fa = $('#opt-alpha'), ff = $('#opt-frost');
+  fa.value = String(v.alpha);
+  ff.value = String(v.frost);
+  fa.oninput = () => { localStorage.setItem('cc_alpha', fa.value); applyAppearanceVars(); };
+  ff.oninput = () => { localStorage.setItem('cc_frost', ff.value); applyAppearanceVars(); };
+})();
 
 /* ---------------------------------------------------------------- 窗口外观（缩放 / 主题 / 三键）
    无边框窗口后顶栏兼任标题栏（拖拽在 CSS，-webkit-app-region）。本段只接线：

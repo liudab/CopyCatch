@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="midnight">
+<head>
+<meta charset="UTF-8">
+<title>CopyCatch 学术图源核查</title>
+<!-- Tauri 桥必须先于首帧脚本与 app.js/backdrop.js：它造出 preload 同形的
+     window.api（含 platform），下方 mac-vibrancy 判定与 app.js 都依赖它。 -->
+<script src="tauri-bridge.js"></script>
+<script>
+/* 首帧主题引导：在样式表应用前落位（同步读 localStorage），避免先渲默认主题再跳变。
+   不认识的值收窄到 midnight，绝不抛。 */
+(function () {
+  try {
+    var t = localStorage.getItem('cc_theme');
+    document.documentElement.dataset.theme = (t === 'daylight') ? 'daylight' : 'midnight';
+  } catch (e) { /* localStorage 不可用则用默认 */ }
+  /* macOS 原生 vibrancy：主进程开 under-window 磨砂，此 class 让雾面降半透明
+     露出系统磨砂（与首帧主题同步落位，避免先实底再跳变）。win32 不加，走
+     backdrop.js 截屏链；无桥（浏览器预览）也不加，保持实底降级观感。 */
+  try {
+    if (window.api && window.api.platform === 'darwin') {
+      document.documentElement.classList.add('mac-vibrancy');
+    }
+  } catch (e) { /* 预览无桥等：不加 class，实底 */ }
+})();
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!-- 窗口壳 #app-shell（LabPan .window-frame 的移植）：透明窗口的 26px 圆角
+     由 CSS clip-path 裁切；.window-backdrop 是主进程截取的桌面图层（磨砂由
+     CSS blur 自绘）；::before 雾面层负责主题底色与渐变团（降级时实底）。 -->
+<div id="app-shell">
+  <div class="window-backdrop" aria-hidden="true"></div>
+<!-- 顶栏兼任标题栏（无边框窗口）：整条可拖拽移动/双击最大化；右侧 .topbar-actions
+     与导航按钮划为 no-drag 操作区。缩放下拉在操作区最左、窗口三键最右（顺序即优先级）。 -->
+<!-- data-tauri-drag-region：WKWebView 不支持 CSS -webkit-app-region: drag，
+     顶栏拖拽改由 Tauri 的属性承载（子元素按钮不继承，仍可点击）。 -->
+<header id="app-topbar" data-tauri-drag-region>
+  <div class="brand" data-tauri-drag-region>CopyCatch <span>学术图源核查</span></div>
+  <nav id="mode-nav">
+    <button data-mode="batch" class="mode active">单批分析</button>
+    <button data-mode="library" class="mode">特征库</button>
+    <button data-mode="settings" class="mode">设置</button>
+  </nav>
+  <span class="flex1"></span>
+  <button id="btn-stop" class="btn danger small" hidden>停止任务</button>
+  <div class="topbar-actions">
+    <div class="pop-menu" id="zoom-menu" title="显示缩放（50% ~ 400%）">
+      <button type="button" class="btn small" id="zoom-btn"
+              aria-haspopup="listbox" aria-expanded="false" aria-label="显示缩放">100%</button>
+      <div class="pop-menu__list" id="zoom-list" role="listbox" aria-label="显示缩放" hidden></div>
+    </div>
+    <button type="button" class="btn small icon-btn" id="theme-btn" title="切换主题（午夜 / 晴空）" aria-label="切换主题">◐</button>
+    <div class="winctl">
+      <button type="button" class="winctl__btn" id="win-min" title="最小化" aria-label="最小化">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><line x1="3.5" y1="8" x2="12.5" y2="8"/></svg>
+      </button>
+      <button type="button" class="winctl__btn" id="win-max" title="最大化" aria-label="最大化">
+        <svg id="win-max-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.6"/></svg>
+      </button>
+      <button type="button" class="winctl__btn winctl__btn--close" id="win-close" title="关闭" aria-label="关闭">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div id="progress-row" hidden>
+  <div id="progress-bar"><div id="progress-fill"></div></div>
+  <div id="progress-text">准备中…</div>
+</div>
+
+<!-- ================================================== 模式一：单批分析（无状态） -->
+<div id="page-batch" class="mode-page">
+  <header id="topbar">
+    <div class="tb-row">
+      <button id="btn-file" class="btn">选择文件</button>
+      <button id="btn-dir" class="btn">选择目录</button>
+      <div id="source-label" class="source-label">未选择来源</div>
+      <label class="chk"><input type="checkbox" id="opt-intra" checked>图内重复</label>
+      <label class="chk"><input type="checkbox" id="opt-simil" checked>图间相似</label>
+      <label class="chk"><input type="checkbox" id="opt-forensic" checked>取证标记</label>
+      <label class="chk" title="Excel 数值痕迹：随机数/公式套用、偏移参数、末位数字与精度异常"><input type="checkbox" id="opt-excel" checked>数据核查</label>
+      <span class="flex1"></span>
+      <button id="btn-adv" class="btn small" title="NCC 阈值 / 最小内点 / 匹配设备">⚙ 参数<span id="adv-dot" class="adv-dot" hidden></span></button>
+      <button id="btn-run" class="btn primary">开始检测</button>
+    </div>
+    <div class="tb-row tb-adv" id="adv-panel" hidden>
+      <label class="chk" title="检出筛选门槛：NCC 低于此值的候选簇不判 verified。调低=更宽松（更多检出），调高=更严格">NCC阈值
+        <input type="number" id="opt-ncc" min="0.5" max="0.95" step="0.05" value="0.8" style="width:58px">
+      </label>
+      <label class="chk" title="几何簇最小内点数：越小越灵敏（噪声风险增加）">最小内点
+        <input type="number" id="opt-minin" min="8" max="64" step="4" value="16" style="width:52px">
+      </label>
+      <select id="opt-device" title="KNN 匹配设备">
+        <option value="auto">GPU 自动</option>
+        <option value="cpu">仅 CPU</option>
+      </select>
+      <span class="muted" style="font-size:12px">运行时覆盖配置文件与默认值；生效阈值随报告落盘</span>
+    </div>
+  </header>
+
+  <main id="main">
+    <aside id="sidebar">
+      <div class="side-title">源文件 <span id="side-count"></span></div>
+      <ul id="file-list"></ul>
+    </aside>
+    <div id="side-split" title="拖动调整栏宽"></div>
+
+    <section id="content">
+      <div id="empty-state">
+        <div class="hero">🧬</div>
+        <h2>选择文件或目录开始检测</h2>
+        <p>支持图片（jpg / png / webp / gif / bmp / tiff）与文档
+          （docx / pptx / xlsx / xlsm / pdf / doc / ppt / xls，自动抽取内嵌图片）。</p>
+        <ul>
+          <li><b>图片内重复</b>——同一张图内部的重复视野 / 拼贴（免分割，自动避开文字/图表与底色）</li>
+          <li><b>图片间相似</b>——文件内与跨文件的同源 / 复用图片对</li>
+          <li><b>取证标记</b>——PS 编辑痕迹、AI 生成嫌疑、元数据与重压缩异常（启发式分级置信度）</li>
+          <li><b>数据核查</b>——Excel 数值痕迹：随机数与公式套用、偏移参数、末位数字与精度异常（只报痕迹，不下结论）</li>
+        </ul>
+        <p class="muted" style="margin-top:14px;font-size:12.5px">无状态会话：不写特征库，报告落在输出目录。</p>
+      </div>
+
+      <nav id="tabs" hidden>
+        <button data-tab="similar" class="tab active">图片间相似 <span id="badge-similar"></span></button>
+        <button data-tab="intra" class="tab">图片内重复 <span id="badge-intra"></span></button>
+        <button data-tab="forensic" class="tab">取证标记 <span id="badge-forensic"></span></button>
+        <button data-tab="excel" class="tab">数据核查 <span id="badge-excel"></span></button>
+        <span class="flex1"></span>
+        <button id="btn-outdir" class="btn small" hidden>打开结果目录</button>
+      </nav>
+      <div id="tab-pages">
+        <div id="page-similar" class="page"></div>
+        <div id="page-intra" class="page" hidden></div>
+        <div id="page-forensic" class="page" hidden></div>
+        <div id="page-excel" class="page" hidden></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ================================================== 模式二：特征库（有状态，来源单元） -->
+<div id="page-library" class="mode-page" hidden>
+  <div class="lib-layout">
+    <aside id="lib-sidebar">
+      <div class="lib-dir-row">
+        <span class="side-title" style="margin:0">特征库</span>
+        <code id="db-dir-label">未选择</code>
+        <button id="btn-db-dir" class="btn small" title="选择库目录">…</button>
+      </div>
+      <div id="db-stats" class="muted" style="font-size:12px;margin:4px 0 8px"></div>
+      <div class="lib-actions">
+        <button id="btn-lib-import" class="btn small primary">📥 导入文件为新来源</button>
+        <button id="btn-lib-import-dir" class="btn small">📥 目录导入</button>
+        <button id="btn-lib-verify" class="btn small" title="清单与哈希表一致性校验">✔ 校验</button>
+      </div>
+      <div class="side-title" style="margin-top:12px">来源单元 <span id="lib-source-count"></span></div>
+      <div id="source-list">
+        <div class="muted" style="font-size:12.5px;padding:8px 4px">
+          一次导入 = 一个来源单元（索引与元数据物理隔离，删除互不影响）。点击查看详情。
+        </div>
+      </div>
+    </aside>
+
+    <section id="lib-content">
+      <nav id="lib-tabs">
+        <button data-ltab="search" class="lib-tab active">🔍 以图查重</button>
+        <button data-ltab="source" class="lib-tab">📦 来源详情</button>
+      </nav>
+
+      <div id="lib-page-search" class="lib-pane">
+        <div class="q-row">
+          <button id="btn-db-query" class="btn">选择查询图…</button>
+          <div id="q-preview" class="q-preview" hidden>
+            <img id="q-thumb">
+            <div>
+              <div id="q-name" class="q-name"></div>
+              <div id="q-dim" class="muted" style="font-size:11.5px"></div>
+            </div>
+          </div>
+          <span class="flex1"></span>
+          <label class="chk">NCC
+            <input type="number" id="lib-ncc" min="0.5" max="0.95" step="0.05" value="0.8" style="width:56px">
+          </label>
+          <label class="chk">内点
+            <input type="number" id="lib-minin" min="8" max="64" step="4" value="16" style="width:50px">
+          </label>
+          <label class="chk">TopK
+            <input type="number" id="lib-topk" min="1" max="30" step="1" value="8" style="width:46px">
+          </label>
+          <button id="btn-query-run" class="btn primary" disabled>检索</button>
+        </div>
+        <p class="muted" style="font-size:12.5px;margin:2px 0 0">
+          对整图或<b>局部裁剪</b>都有效；命中走与单批模式相同的验证闸与掩膜，
+          命中可追溯到 来源 → 文件 → 页/媒体名 → 区域。
+        </p>
+        <div id="db-results">
+          <div class="muted" style="padding:24px;text-align:center">选择查询图后检索。</div>
+        </div>
+      </div>
+
+      <div id="lib-page-source" class="lib-pane" hidden>
+        <div id="source-detail">
+          <div class="muted" style="padding:24px;text-align:center">
+            左侧选择一个来源单元查看图片清单与追溯链。
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<!-- ================================================== 设置 -->
+<div id="page-settings" class="mode-page" hidden>
+  <div class="settings-wrap">
+    <h3>常用默认值</h3>
+    <p class="muted" style="font-size:12.5px">
+      界面各处（单批 ⚙ 参数 / 特征库检索）的初始值。优先级：运行时输入 &gt; 此默认值 &gt; 配置文件 &gt; 内置默认。
+    </p>
+    <div class="settings-row">
+      <label class="chk">NCC阈值
+        <input type="number" id="def-ncc" min="0.5" max="0.95" step="0.05" value="0.8" style="width:60px">
+      </label>
+      <label class="chk">最小内点
+        <input type="number" id="def-minin" min="8" max="64" step="4" value="16" style="width:54px">
+      </label>
+      <label class="chk">检索 TopK
+        <input type="number" id="def-topk" min="1" max="30" step="1" value="8" style="width:50px">
+      </label>
+      <button id="btn-def-save" class="btn small primary">保存默认值</button>
+      <span id="def-status" class="muted"></span>
+    </div>
+
+
+    <h3 style="margin-top:26px">数据核查默认值</h3>
+    <p class="muted" style="font-size:12.5px">
+      Excel 数值痕迹检测的样本量门槛与输出条数；优先级同上（运行时输入 &gt; 此默认值 &gt; 配置文件 &gt; 内置默认）。
+      完整阈值（语义白名单、物理常识精度规则、格点判定等）在下方 TOML 的 <code>[excel]</code> 节。
+    </p>
+    <div class="settings-row">
+      <label class="chk" title="列对常量偏移 / 整行平移 / 跨列尾数一致：至少多少行对齐才判">关系最小样本
+        <input type="number" id="def-xl-rel" min="3" max="50" step="1" value="5" style="width:56px">
+      </label>
+      <label class="chk" title="末位数字与随机弱指纹检验：至少多少个值才做">统计最小样本
+        <input type="number" id="def-xl-stats" min="10" max="200" step="5" value="20" style="width:62px">
+      </label>
+      <label class="chk" title="等差漂移：至少连续多少个值（≥3 个连续等差）">漂移最小点数
+        <input type="number" id="def-xl-drift" min="4" max="20" step="1" value="4" style="width:56px">
+      </label>
+      <label class="chk" title="每类结论最多输出几条（按置信排序截断）">每类最多输出
+        <input type="number" id="def-xl-max" min="1" max="100" step="1" value="20" style="width:58px">
+      </label>
+      <label class="chk" title=".csv 无公式与格式信息，只跑数值层"><input type="checkbox" id="def-xl-csv">纳入 .csv</label>
+      <button id="btn-xl-save" class="btn small primary">保存数据核查默认值</button>
+      <span id="xl-status" class="muted"></span>
+    </div>
+    <h3 style="margin-top:26px">外观</h3>
+    <div class="settings-row">
+      <label class="chk"><input type="checkbox" id="opt-transparency" checked>透明磨砂窗口
+        <span class="muted" style="font-size:12px">透出桌面并模糊（液态玻璃）；关闭后回到实底窗口，重启应用后生效</span>
+      </label>
+    </div>
+    <div class="settings-row">
+      <label class="chk">透明度
+        <input type="range" id="opt-alpha" min="0" max="100" style="width:150px">
+      </label>
+      <label class="chk">磨砂程度
+        <input type="range" id="opt-frost" min="0" max="100" style="width:150px">
+      </label>
+      <span class="muted" style="font-size:12px">透明磨砂生效时实时调节并记忆：透明度 0=最透 / 100=最实；磨砂 0=清晰 / 100=最糊</span>
+    </div>
+
+    <h3 style="margin-top:26px">阈值配置文件（TOML）</h3>
+    <p class="muted" style="font-size:12.5px">
+      全量阈值外置文件；每次运行的生效配置整体写入 results.json 的 config_snapshot。
+    </p>
+    <div class="settings-row">
+      <code id="config-path-label">未选择</code>
+      <button id="btn-config-pick" class="btn small">选择/新建…</button>
+      <button id="btn-config-template" class="btn small">生成模板</button>
+      <button id="btn-config-save" class="btn small primary">保存</button>
+      <span id="config-status" class="muted"></span>
+    </div>
+    <textarea id="config-editor" spellcheck="false" placeholder="# 选择或生成配置文件后在此编辑；删除不想覆盖的行 = 使用内置默认"></textarea>
+  </div>
+</div>
+
+<!-- ================================================== 全局详情弹层（两模式共用查看器） -->
+<div id="detail-modal" hidden>
+  <div class="dm-inner">
+    <div class="detail-head">
+      <button class="btn small back-btn">← 返回</button>
+      <div class="stats"></div>
+      <span class="flex1"></span>
+      <button class="btn small dm-close" title="关闭 (Esc)">✕</button>
+    </div>
+    <div class="viewer-tools">
+      <label><input type="checkbox" id="vw-lines" checked> 特征点连线</label>
+      <label><input type="checkbox" id="vw-poly" checked> 重复区域</label>
+      <label><input type="checkbox" id="vw-dots" checked> 特征点</label>
+      <span class="flex1"></span>
+      <span>缩放</span><input type="range" id="vw-zoom" min="20" max="400" value="100">
+      <button class="btn small" id="vw-fit">适应窗口</button>
+      <button class="btn small" id="vw-original">1:1</button>
+      <span class="legend">源区<span class="box" style="background:rgba(80,150,255,.45)"></span>
+      重复区<span class="box" style="background:rgba(255,60,80,.45)"></span></span>
+    </div>
+    <div id="viewer-wrap"><canvas id="viewer"></canvas></div>
+  </div>
+</div>
+
+<script src="backdrop.js"></script>
+<script src="app.js"></script>
+</div>
+</body>
+</html>

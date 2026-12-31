@@ -1,0 +1,7 @@
+{
+  "name": "copycatch-academic-deck",
+  "private": true,
+  "description": "CopyCatch 学术汇报 PPT 构建脚本（pptxgenjs）",
+  "scripts": { "build": "node build.js", "qa": "python qa_check.py ../CopyCatch_学术汇报.pptx" },
+  "dependencies": { "pptxgenjs": "^3.12.0" }
+}

@@ -11,11 +11,24 @@
     var t = localStorage.getItem('cc_theme');
     document.documentElement.dataset.theme = (t === 'daylight') ? 'daylight' : 'midnight';
   } catch (e) { /* localStorage 不可用则用默认 */ }
+  /* macOS 原生 vibrancy：主进程开 under-window 磨砂，此 class 让雾面降半透明
+     露出系统磨砂（与首帧主题同步落位，避免先实底再跳变）。win32 不加，走
+     backdrop.js 截屏链；无桥（浏览器预览）也不加，保持实底降级观感。 */
+  try {
+    if (window.api && window.api.platform === 'darwin') {
+      document.documentElement.classList.add('mac-vibrancy');
+    }
+  } catch (e) { /* 预览无桥等：不加 class，实底 */ }
 })();
 </script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<!-- 窗口壳 #app-shell（LabPan .window-frame 的移植）：透明窗口的 26px 圆角
+     由 CSS clip-path 裁切；.window-backdrop 是主进程截取的桌面图层（磨砂由
+     CSS blur 自绘）；::before 雾面层负责主题底色与渐变团（降级时实底）。 -->
+<div id="app-shell">
+  <div class="window-backdrop" aria-hidden="true"></div>
 <!-- 顶栏兼任标题栏（无边框窗口）：整条可拖拽移动/双击最大化；右侧 .topbar-actions
      与导航按钮划为 no-drag 操作区。缩放下拉在操作区最左、窗口三键最右（顺序即优先级）。 -->
 <header id="app-topbar">
@@ -63,6 +76,7 @@
       <label class="chk"><input type="checkbox" id="opt-intra" checked>图内重复</label>
       <label class="chk"><input type="checkbox" id="opt-simil" checked>图间相似</label>
       <label class="chk"><input type="checkbox" id="opt-forensic" checked>取证标记</label>
+      <label class="chk" title="Excel 数值痕迹：随机数/公式套用、偏移参数、末位数字与精度异常"><input type="checkbox" id="opt-excel" checked>数据核查</label>
       <span class="flex1"></span>
       <button id="btn-adv" class="btn small" title="NCC 阈值 / 最小内点 / 匹配设备">⚙ 参数<span id="adv-dot" class="adv-dot" hidden></span></button>
       <button id="btn-run" class="btn primary">开始检测</button>
@@ -94,11 +108,12 @@
         <div class="hero">🧬</div>
         <h2>选择文件或目录开始检测</h2>
         <p>支持图片（jpg / png / webp / gif / bmp / tiff）与文档
-          （docx / pptx / xlsx / pdf / doc / ppt / xls，自动抽取内嵌图片）。</p>
+          （docx / pptx / xlsx / xlsm / pdf / doc / ppt / xls，自动抽取内嵌图片）。</p>
         <ul>
           <li><b>图片内重复</b>——同一张图内部的重复视野 / 拼贴（免分割，自动避开文字/图表与底色）</li>
           <li><b>图片间相似</b>——文件内与跨文件的同源 / 复用图片对</li>
           <li><b>取证标记</b>——PS 编辑痕迹、AI 生成嫌疑、元数据与重压缩异常（启发式分级置信度）</li>
+          <li><b>数据核查</b>——Excel 数值痕迹：随机数与公式套用、偏移参数、末位数字与精度异常（只报痕迹，不下结论）</li>
         </ul>
         <p class="muted" style="margin-top:14px;font-size:12.5px">无状态会话：不写特征库，报告落在输出目录。</p>
       </div>
@@ -107,6 +122,7 @@
         <button data-tab="similar" class="tab active">图片间相似 <span id="badge-similar"></span></button>
         <button data-tab="intra" class="tab">图片内重复 <span id="badge-intra"></span></button>
         <button data-tab="forensic" class="tab">取证标记 <span id="badge-forensic"></span></button>
+        <button data-tab="excel" class="tab">数据核查 <span id="badge-excel"></span></button>
         <span class="flex1"></span>
         <button id="btn-outdir" class="btn small" hidden>打开结果目录</button>
       </nav>
@@ -114,6 +130,7 @@
         <div id="page-similar" class="page"></div>
         <div id="page-intra" class="page" hidden></div>
         <div id="page-forensic" class="page" hidden></div>
+        <div id="page-excel" class="page" hidden></div>
       </div>
     </section>
   </main>
@@ -211,6 +228,45 @@
       <span id="def-status" class="muted"></span>
     </div>
 
+
+    <h3 style="margin-top:26px">数据核查默认值</h3>
+    <p class="muted" style="font-size:12.5px">
+      Excel 数值痕迹检测的样本量门槛与输出条数；优先级同上（运行时输入 &gt; 此默认值 &gt; 配置文件 &gt; 内置默认）。
+      完整阈值（语义白名单、物理常识精度规则、格点判定等）在下方 TOML 的 <code>[excel]</code> 节。
+    </p>
+    <div class="settings-row">
+      <label class="chk" title="列对常量偏移 / 整行平移 / 跨列尾数一致：至少多少行对齐才判">关系最小样本
+        <input type="number" id="def-xl-rel" min="3" max="50" step="1" value="5" style="width:56px">
+      </label>
+      <label class="chk" title="末位数字与随机弱指纹检验：至少多少个值才做">统计最小样本
+        <input type="number" id="def-xl-stats" min="10" max="200" step="5" value="20" style="width:62px">
+      </label>
+      <label class="chk" title="等差漂移：至少连续多少个值（≥3 个连续等差）">漂移最小点数
+        <input type="number" id="def-xl-drift" min="4" max="20" step="1" value="4" style="width:56px">
+      </label>
+      <label class="chk" title="每类结论最多输出几条（按置信排序截断）">每类最多输出
+        <input type="number" id="def-xl-max" min="1" max="100" step="1" value="20" style="width:58px">
+      </label>
+      <label class="chk" title=".csv 无公式与格式信息，只跑数值层"><input type="checkbox" id="def-xl-csv">纳入 .csv</label>
+      <button id="btn-xl-save" class="btn small primary">保存数据核查默认值</button>
+      <span id="xl-status" class="muted"></span>
+    </div>
+    <h3 style="margin-top:26px">外观</h3>
+    <div class="settings-row">
+      <label class="chk"><input type="checkbox" id="opt-transparency" checked>透明磨砂窗口
+        <span class="muted" style="font-size:12px">透出桌面并模糊（液态玻璃）；关闭后回到实底窗口，重启应用后生效</span>
+      </label>
+    </div>
+    <div class="settings-row">
+      <label class="chk">透明度
+        <input type="range" id="opt-alpha" min="0" max="100" style="width:150px">
+      </label>
+      <label class="chk">磨砂程度
+        <input type="range" id="opt-frost" min="0" max="100" style="width:150px">
+      </label>
+      <span class="muted" style="font-size:12px">透明磨砂生效时实时调节并记忆：透明度 0=最透 / 100=最实；磨砂 0=清晰 / 100=最糊</span>
+    </div>
+
     <h3 style="margin-top:26px">阈值配置文件（TOML）</h3>
     <p class="muted" style="font-size:12.5px">
       全量阈值外置文件；每次运行的生效配置整体写入 results.json 的 config_snapshot。
@@ -250,6 +306,8 @@
   </div>
 </div>
 
+<script src="backdrop.js"></script>
 <script src="app.js"></script>
+</div>
 </body>
 </html>

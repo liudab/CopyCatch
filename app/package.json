@@ -6,9 +6,14 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "build-engine": "cd .. && python -m PyInstaller copycatch_engine.spec"
+    "build-engine": "cd .. && python -m PyInstaller copycatch_engine.spec",
+    "build-server": "cd .. && python -m PyInstaller copycatch_server.spec",
+    "build-server-onedir": "cd .. && python -m PyInstaller copycatch_server_onedir.spec --distpath dist_onedir --workpath build_onedir_server"
   },
   "devDependencies": {
     "electron": "^44.4.5"
+  },
+  "dependencies": {
+    "koffi": "^3.3.3"
   }
 }
