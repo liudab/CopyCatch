@@ -507,7 +507,7 @@ ipcMain.handle('select-source', async (_e, kind) => {
 // 0.3~2.3s）。改为首次操作时懒启动一个常驻 copycatch_server.py（stdin/stdout
 // JSON-lines）：之后每次操作只发一行请求；进度行原样转发 renderer，结果与旧
 // spawn 路径返回值一致。server 不可用 / 启动失败 / 中途崩溃都回退旧 spawn。
-// 协议：copycatch_server.py 头部注释 + perf_research/P0_SERVER_NOTES.md。
+// 协议：copycatch_server.py 头部注释。
 
 function serverCommand() {
   if (serverDisabled) return null;

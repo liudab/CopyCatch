@@ -11,8 +11,8 @@
 
 1. **只用标准库**：不 import numpy / cv2 / cc_*，所以在没有引擎依赖的机器上
    也能跑（skill 分发到别的机器时，桥与报告都不需要引擎的依赖）。
-2. **只读 results.json**：绝不改写引擎输出。`perf_research/acceptance.py` 对
-   results.json 的 matches/flags/assets 做规范化摘要比对，改一个字节基线就破。
+2. **只读 results.json**：绝不改写引擎输出——验收会对 results.json 的
+   matches/flags/assets 做规范化摘要比对，改一个字节基线就破。
 3. **口径不越界**：报告固定带「局限与口径」章节——软件只提供证据与痕迹，
    不判定学术不端；数据核查只报痕迹；取证「没有标识 ≠ 不是 AI 生成」。
 

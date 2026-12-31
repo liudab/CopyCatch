@@ -869,7 +869,7 @@ md5 一致（GPU 路径实测 260 条两次 md5 全等）。
 - **P1 验收（48/48 PASS）**：P0 的 canonical digests 全部不变（32mp d356…、1mp 3c91…、
   pair 9b95…），同设备两跑一致；18 图批量 260 条 matches+flags 摘要与 T32b 基线一致；
   server/打包 smoke 全绿；masktest 11/11、hardtest 3/3+压力项、selftest 全 PASS。
-  详见 perf_research/P1_ACCEPTANCE.md。
+  详见内部验收记录（未随仓库公开）。
 
 **T36 / P1 收尾（2026-10-20，CPU 缓存/库检索/输出体积/grow_region；最终验收 59/59 PASS）**：
 
@@ -893,7 +893,7 @@ md5 一致（GPU 路径实测 260 条两次 md5 全等）。
   RANSAC/NCC raw 缓存（待红线裁定）；SuperPoint+LightGlue（待立项）。
 - **最终验收 59/59 PASS**：P0+P1 全量回归、CPU/GPU 缓存、库检索、打包、18 图批量 260 条
   matches digest 与 T32b 基线一致、masktest/hardtest/selftest 全绿。
-  详见 perf_research/P1_COMPLETE_ACCEPTANCE.md。
+  详见内部验收记录（未随仓库公开）。
 
 **T37 / 图间路径复查与重构（2026-11-24，带真值评测驱动；图内逐位不变）**：
 
@@ -946,7 +946,7 @@ NCC 被稀释到闸下。逐项改动与实测：
 - **回归**：图内路径**逐位不变**（32MP `d356c5023f6f7f9e` / 1MP `3c91e45de116b3e7`
   matches+flags 全等，退化闸只作用于图间）；18 图批量图内 191 条逐位一致；图间
   重标基线（pair `a206c5b1cccb2555`、库检索 matches `66c5bdd564c53c0b`、
-  批量固化在 `perf_research/acceptance/batch_base/`）。
+  批量基线固化在内部验收目录（未随仓库公开））。
 - **打包体积（同一轮审计 + spec 改动，未重建前为算术值）**：onedir 282.58 MiB 起，
   默认剔除 opencv 的 FFmpeg 视频 DLL（30.9 MiB）、`excludes` 掉 lxml/fontTools
   （8.8 MiB）、剔除 PIL 重型插件二进制（8.6 MiB）→ 约 236.5 MiB（−17%）；

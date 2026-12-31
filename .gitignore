@@ -17,19 +17,12 @@ selftest_out/
 _featuredb/
 _testset/
 
-# P0/POC 验收产物（体积大，不入库；说明文档与脚本仍在 perf_research/）
-perf_research/data/
-perf_research/ref/
-perf_research/acceptance/
-perf_research/lead_tmp/
-perf_research/fixer_tests/out*/
-perf_research/server_tests/out*/
-perf_research/p1_bench/
-perf_research/p1_sift/out*/
-perf_research/p1_sift/siml_input/
-perf_research/p1_engine/out/
-perf_research/p1_grow/cap_out_*/
-perf_research/p1_grow/cases/
+# 已从仓库撤回的材料（本地副本请放在仓库外；此处防止误加回来）
+PATENT_DRAFT.md
+PATENT_DRAFT.docx
+patent_figures/
+perf_research/
+rust_eval/
 
 # ---- Tauri 桌面壳（app-tauri/）----
 app-tauri/target/

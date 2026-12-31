@@ -131,8 +131,8 @@ schema 直接取 `TOOL_SPECS`（低层 `Server` API），不做签名推断—�
 
 ## 硬约束
 
-1. **桥只读 `results.json`**，不改引擎输出——`perf_research/acceptance.py` 对
-   matches/flags/assets 做规范化摘要比对（硬编码基线 + `--packaging` 比 exe↔python）。
+1. **桥只读 `results.json`**，不改引擎输出——验收会对 matches/flags/assets 做规范化摘要比对
+   （硬编码基线 + `--packaging` 比 exe↔python）；验收脚本属内部材料，未随仓库公开。
 2. **只用标准库**，不 import numpy/cv2/cc_*——只有引擎 exe 的机器也能跑。
 3. **口径不越界**：报告固定带「局限与口径」章节——只提供证据与痕迹，不判定学术不端；
    数据核查只报痕迹；取证「没有标识 ≠ 不是 AI 生成」。

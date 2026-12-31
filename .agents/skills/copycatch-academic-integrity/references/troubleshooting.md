@@ -102,7 +102,7 @@ python scripts/cc_agent.py doctor --json   # 结构化
 - **桥需要 Python**：目标机器完全没有 Python 时用不了桥（要把桥打成第 4 个 PyInstaller 包才行，未做）。
 - **MCP 客户端**：官方 SDK 的 `stdio_client` 在部分 Windows 环境会挂住；服务端本身可用
   （可用原始 JSON-RPC 验证）。遇到就退回 CLI 桥。
-- **改了引擎源码**：`perf_research/acceptance.py` 的 `--packaging` 会比对 exe↔python，
+- **改了引擎源码**：内部验收脚本的 `--packaging` 会比对 exe↔python（脚本未随仓库公开），
   必须重建三个包再跑，否则会挂。桥与报告不改引擎输出，不涉及。
 
 ## skill 安装与同步

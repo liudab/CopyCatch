@@ -95,7 +95,7 @@ python -m PyInstaller copycatch_server_onedir.spec --noconfirm --distpath dist_o
 - 依赖清单：`requirements.txt`（必需）/ `requirements-optional.txt`（faiss·c2pa·onnxruntime·mcp·torch）
 
 口径：只产出**证据与痕迹**，不判定学术不端；桥默认 `--device cpu`（GPU 与 CPU 在压线边界簇上
-结果可能不同）。验收：`perf_research/acceptance.py` 的 `step_agent()` 会比对「经桥」与
+结果可能不同）。内部验收脚本（未随仓库公开）的 `step_agent()` 会比对「经桥」与
 「直跑引擎」的 `results.json` 规范化摘要**逐位一致**，并校验退出码语义与 skill 副本同步。
 
 ## 性能参考

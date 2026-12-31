@@ -15,9 +15,13 @@ import subprocess
 import sys
 import time
 
-ROOT = pathlib.Path(r"D:\CodeWork\copycatch")
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "perf_research" / "proto"))
-import canon  # noqa: E402
+try:
+    import canon  # noqa: E402
+except ImportError:
+    sys.exit("本脚本依赖未公开的内部验收材料（perf_research/proto/canon.py），"
+             "公开仓库中不可用；需要时请联系维护者索取。")
 
 EXE = ROOT / "app-tauri" / "target" / "release" / "copycatch.exe"
 OUT = ROOT / "_bench" / "tauri_e2e.json"

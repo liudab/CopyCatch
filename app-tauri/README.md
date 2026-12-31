@@ -6,7 +6,7 @@
 
 ## 为什么另做一个壳
 
-`rust_eval/` 的评估结论：本项目算力全在 OpenCV C++ / numpy / CUDA 里，
+内部评估结论（Rust 重写评估，未随仓库公开）：本项目算力全在 OpenCV C++ / numpy / CUDA 里，
 Rust 化的意义在**分发与进程模型**（D 形态），不在算法。实测收益：
 
 | 指标 | Electron 44 | Tauri 2 | 变化 |

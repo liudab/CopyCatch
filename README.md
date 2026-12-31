@@ -62,15 +62,14 @@ copycatch_agent.py       桥的便捷入口      copycatch_mcp.py   MCP server
 app-tauri/               桌面壳（Tauri 2，macOS 与 Windows）
 app/                     早期 Electron 壳（保留参考）
 installer/               Windows 安装包（Inno Setup）构建与冒烟脚本
-perf_research/           验收脚本、验收记录与历史研究材料
 docs/                    设计文档与成品重建脚本
 ```
 
 说明：
 
 - 桌面版与引擎二进制（`dist/`、`dist_onedir/`、`dist_installer/`）不入库，通过 Releases 分发。
-- 验收用的测试图与特征库（`_testset/`、`_bench/subset/`、`perf_research/ref/` 等）体积大且含第三方素材，**不入库**；`perf_research/acceptance.py` 的部分步骤需要自备数据。
-- `perf_research/` 里除 `acceptance.py` 与 `proto/canon.py` 外，多为历史研究探针，含本机绝对路径，**不属于受支持接口**。
+- 验收用的测试图与特征库（`_testset/`、`_bench/subset/` 等）体积大且含第三方素材，**不入库**。
+- 验收脚本、验收记录与内部研究材料（含 `_bench/tauri_e2e_verify.py` 依赖的规范化摘要模块）**不在公开仓库**，需要时联系维护者索取。
 
 ## 文档
 
@@ -83,16 +82,15 @@ docs/                    设计文档与成品重建脚本
 | [agent/README.md](agent/README.md) | 桥与 MCP 的契约：子命令、退出码、摘要字段 |
 | [app-tauri/README.md](app-tauri/README.md) / [installer/README.md](installer/README.md) | 桌面壳与安装包构建 |
 
-## 验收与测试
+## 测试
 
 ```bash
-python perf_research/acceptance.py [--full] [--suites] [--packaging]
 python cc_masktest.py && python cc_hardtest.py && python cc_mergetest.py
 python cc_forensictest.py && python cc_exceltest.py
 python selfdup_detect.py --selftest
 ```
 
-`--packaging` 会比对打包 exe 与源码运行结果的规范化摘要（逐位一致）。
+端到端验收脚本（比对打包 exe 与源码运行结果的规范化摘要、逐位一致）属内部材料，未随仓库公开。
 
 ## 已知边界
 
